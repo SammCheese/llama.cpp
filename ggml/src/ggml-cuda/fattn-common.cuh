@@ -58,6 +58,48 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+static inline const ggml_tensor * ggml_cuda_fattn_root_view(const ggml_tensor * t, size_t & total_offs) {
+    total_offs = 0;
+    while (t && t->view_src) {
+        total_offs += t->view_offs;
+        t = t->view_src;
+    }
+    return t;
+}
+
+static inline bool ggml_cuda_fattn_is_overlapping_kv_view(
+        const ggml_tensor * K, const ggml_tensor * V, size_t & byte_diff_out, size_t & n_el_compact_out) {
+    size_t k_offs = 0;
+    size_t v_offs = 0;
+    const ggml_tensor * k_root = ggml_cuda_fattn_root_view(K, k_offs);
+    const ggml_tensor * v_root = ggml_cuda_fattn_root_view(V, v_offs);
+    if (!k_root || k_root != v_root || K->type != V->type) {
+        return false;
+    }
+    if (v_offs <= k_offs || K->nb[1] != V->nb[1] || K->nb[2] != V->nb[2] || K->nb[3] != V->nb[3]) {
+        return false;
+    }
+    const size_t diff = v_offs - k_offs;
+    if (K->ne[2] <= 0 || K->nb[2] == 0 || diff >= K->nb[2]) {
+        return false;
+    }
+    const size_t bs = ggml_blck_size(K->type);
+    const size_t ts = ggml_type_size(K->type);
+    if (K->nb[2] % ts != 0 || diff % ts != 0) {
+        return false;
+    }
+    if (K->nb[1] != (size_t) K->ne[2] * K->nb[2]) {
+        return false;
+    }
+    if (K->ne[3] > 1 && K->nb[3] != (size_t) K->ne[1] * K->nb[1]) {
+        return false;
+    }
+    const size_t head_stride_el = (K->nb[2] / ts) * bs;
+    byte_diff_out    = diff;
+    n_el_compact_out = (size_t) K->ne[3] * (size_t) K->ne[1] * (size_t) K->ne[2] * head_stride_el;
+    return true;
+}
+
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
@@ -69,6 +111,10 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     GGML_ASSERT(V != nullptr);
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    size_t kv_byte_diff = 0;
+    size_t n_el_compact = 0;
+    const bool V_is_K_offset_view = !V_is_K_view && need_f16_K && need_f16_V &&
+        ggml_cuda_fattn_is_overlapping_kv_view(K, V, kv_byte_diff, n_el_compact);
 
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
@@ -76,12 +122,16 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
         data.K   = data.end;
-        data.end += ggml_nelements(K)*ggml_type_size(GGML_TYPE_F16);
+        data.end += (V_is_K_offset_view ? n_el_compact : (size_t) ggml_nelements(K))*ggml_type_size(GGML_TYPE_F16);
     }
 
     if (need_f16_V && V->type != GGML_TYPE_F16) {
         if (V_is_K_view) {
             data.V = data.K;
+        } else if (V_is_K_offset_view) {
+            const size_t bs = ggml_blck_size(K->type);
+            const size_t ts = ggml_type_size(K->type);
+            data.V = data.K + (kv_byte_diff / ts) * bs * ggml_type_size(GGML_TYPE_F16);
         } else {
             data.end = GGML_PAD(data.end, 128);
             data.V   = data.end;
@@ -1296,6 +1346,10 @@ void launch_fattn(
     const ggml_tensor * V = dst->src[2];
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    size_t kv_byte_diff = 0;
+    size_t n_el_compact = 0;
+    const bool V_is_K_offset_view = !V_is_K_view && need_f16_K && need_f16_V &&
+        ggml_cuda_fattn_is_overlapping_kv_view(K, V, kv_byte_diff, n_el_compact);
 
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * sinks   = dst->src[4];
@@ -1345,7 +1399,14 @@ void launch_fattn(
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
+        if (V_is_K_offset_view) {
+            to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+            to_fp16(K_data, K_f16, n_el_compact, main_stream);
+
+            nb11 = nb11*bs*sizeof(half)/ts;
+            nb12 = nb12*bs*sizeof(half)/ts;
+            nb13 = nb13*bs*sizeof(half)/ts;
+        } else if (ggml_is_contiguously_allocated(K)) {
             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
 
@@ -1370,6 +1431,13 @@ void launch_fattn(
     if (need_f16_V && V->type != GGML_TYPE_F16) {
         if (V_is_K_view) {
             V_data = K_data;
+            nb21   = nb11;
+            nb22   = nb12;
+            nb23   = nb13;
+        } else if (V_is_K_offset_view) {
+            const size_t bs = ggml_blck_size(K->type);
+            const size_t ts = ggml_type_size(K->type);
+            V_data = K_data + (kv_byte_diff / ts) * bs * sizeof(half);
             nb21   = nb11;
             nb22   = nb12;
             nb23   = nb13;

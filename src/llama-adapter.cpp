@@ -23,11 +23,49 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
 
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
     ggml_tensor * layer_dir = tensor_for(il);
-    if (layer_dir != nullptr) {
-        cur = ggml_add(ctx, cur, layer_dir);
+    if (layer_dir == nullptr) {
+        return cur;
     }
 
-    return cur;
+    switch (mode) {
+        case LLAMA_CVEC_MODE_NORM_PRESERVING: {
+            ggml_tensor * h_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, cur)));
+            ggml_tensor * steered = ggml_add(ctx, cur, layer_dir);
+            ggml_tensor * steered_unit = ggml_l2_norm(ctx, steered, 1e-6f);
+            return ggml_mul(ctx, steered_unit, h_norm);
+        }
+        case LLAMA_CVEC_MODE_CLAMPED: {
+            // push along unit(layer_dir) only up to ||layer_dir||
+            ggml_tensor * v_hat = ggml_l2_norm(ctx, layer_dir, 1e-6f);
+            ggml_tensor * v_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, layer_dir)));
+            ggml_tensor * proj = ggml_sum_rows(ctx, ggml_mul(ctx, cur, v_hat));
+            ggml_tensor * neg_delta = ggml_sub(ctx, proj, v_norm);
+            ggml_tensor * delta = ggml_scale(ctx, ggml_clamp(ctx, neg_delta, -1e30f, 0.0f), -1.0f);
+            ggml_tensor * v_hat_rep = ggml_repeat(ctx, v_hat, cur);
+            return ggml_add(ctx, cur, ggml_mul(ctx, v_hat_rep, delta));
+        }
+        case LLAMA_CVEC_MODE_ADD:
+        default:
+            return ggml_add(ctx, cur, layer_dir);
+    }
+}
+
+uint32_t llama_adapter_cvec::get_n_nodes() const {
+    if (layer_start < 0 || layer_end < layer_start || tensors.empty()) {
+        return 0;
+    }
+    const int32_t hi = std::min<int32_t>(layer_end, (int32_t) tensors.size() - 1);
+    const int32_t lo = std::max<int32_t>(layer_start, 1);
+    if (hi < lo) {
+        return 0;
+    }
+    const uint32_t n_active = (uint32_t) (hi - lo + 1);
+    switch (mode) {
+        case LLAMA_CVEC_MODE_NORM_PRESERVING: return 8u * n_active;
+        case LLAMA_CVEC_MODE_CLAMPED:         return 16u * n_active;
+        case LLAMA_CVEC_MODE_ADD:
+        default:                              return 2u * n_active;
+    }
 }
 
 bool llama_adapter_cvec::init(const llama_model & model) {
@@ -127,8 +165,11 @@ bool llama_adapter_cvec::apply(
         assert(tensors[il] != nullptr);
 
         const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
+        const size_t n_bytes = n_embd * ggml_element_size(tensors[il]);
         if (off + n_embd <= len) {
-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
+            ggml_backend_tensor_set(tensors[il], data + off, 0, n_bytes);
+        } else {
+            ggml_backend_tensor_memset(tensors[il], 0, 0, n_bytes);
         }
     }
 

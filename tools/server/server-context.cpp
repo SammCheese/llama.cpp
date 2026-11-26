@@ -15,6 +15,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "declarative-attn.h"
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
@@ -394,9 +395,15 @@ struct server_slot {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
+        da.reset();
+        if (ctx_tgt) {
+            llama_memory_seq_mask_set(llama_get_memory(ctx_tgt), id, nullptr, 0);
+        }
 
         prompt.clear();
     }
+
+    common_da_state da;
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
@@ -436,6 +443,11 @@ struct server_slot {
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
+
+        da.reset();
+        if (ctx_tgt) {
+            llama_memory_seq_mask_set(llama_get_memory(ctx_tgt), id, nullptr, 0);
+        }
 
         spec_is_replay = false;
 
@@ -879,6 +891,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.da     = da;
         other.init_sampler();
     }
 };
@@ -2128,6 +2141,14 @@ private:
             slot.generated_tokens.push_back(result.tok);
         }
         slot.has_next_token = true;
+
+        // Declarative Attention: update reversible global KV mask when CoT emits <global>/<focus>/<local>
+        if (slot.da.is_active() && slot.da.feed_token(token_str)) {
+            if (slot.da.apply_mask(llama_get_memory(ctx_tgt), slot.id)) {
+                SLT_INF(slot, "declarative-attn transition #%d -> %s\n",
+                        slot.da.n_transitions, slot.da.describe_mode().c_str());
+            }
+        }
 
         // check if there is incomplete UTF-8 character at the end
         bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
@@ -4825,6 +4846,14 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+
+                if (params_base.declarative_attn) {
+                    slot.da.init_from_prompt(vocab, slot.prompt.tokens.get_text_tokens(), params_base.da_chunk_size);
+                    if (slot.da.is_active()) {
+                        SLT_INF(slot, "declarative-attn enabled: %zu chunks (prefix=[0,%d), gen=[%d,inf))\n",
+                                slot.da.chunks.size(), slot.da.pos_prefix_end, slot.da.pos_gen_start);
+                    }
+                }
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());

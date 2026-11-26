@@ -844,7 +844,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
-        if (self_v_idxs) {
+        if (self_v_idxs && self_v_idxs->buffer) {
             mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
         }
     }
@@ -855,7 +855,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
-        if (self_v_idxs_swa) {
+        if (self_v_idxs_swa && self_v_idxs_swa->buffer) {
             mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
         }
     }
@@ -3420,6 +3420,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 
     inp->self_k_rot = mctx_cur->get_k_rot();
     inp->self_v_rot = mctx_cur->get_v_rot();
+    inp->self_k_signs = mctx_cur->get_k_signs();
+    inp->self_v_signs = mctx_cur->get_v_signs();
 
     return inp;
 }
@@ -3485,11 +3487,18 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
+        if ((size_t) il < inp->self_k_signs.size() && inp->self_k_signs[il]) {
+            q_cur = ggml_mul(ctx0, q_cur, inp->self_k_signs[il]);
+            k_cur = ggml_mul(ctx0, k_cur, inp->self_k_signs[il]);
+        }
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
     }
 
     if (inp->self_v_rot[il]) {
+        if ((size_t) il < inp->self_v_signs.size() && inp->self_v_signs[il]) {
+            v_cur = ggml_mul(ctx0, v_cur, inp->self_v_signs[il]);
+        }
         v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
     }
 
@@ -3535,6 +3544,14 @@ ggml_tensor * llm_graph_context::build_attn(
 
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+        if ((size_t) il < inp->self_v_signs.size() && inp->self_v_signs[il]) {
+            const int64_t ne0 = cur->ne[0];
+            const int64_t ne1 = cur->ne[1];
+            const int64_t hd  = inp->self_v_signs[il]->ne[0];
+            cur = ggml_reshape_2d(ctx0, cur, hd, ggml_nelements(cur) / hd);
+            cur = ggml_mul(ctx0, cur, inp->self_v_signs[il]);
+            cur = ggml_reshape_2d(ctx0, cur, ne0, ne1);
+        }
     }
 
     if (wo) {
@@ -3767,23 +3784,40 @@ static ggml_tensor * build_attn_iswa_impl(
 
     const bool is_swa = hparams.is_swa(il);
 
+    const auto * mctx_iswa = inp->mctx;
+    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+    const bool   is_compact = mctx_cur->is_compact_k_eq_v();
+
     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
     auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
+    const auto & k_signs_vec = is_swa ? inp->self_k_signs_swa : inp->self_k_signs;
+    const auto & v_signs_vec = is_swa ? inp->self_v_signs_swa : inp->self_v_signs;
+    auto * k_signs = (size_t) il < k_signs_vec.size() ? k_signs_vec[il] : nullptr;
+    auto * v_signs = (size_t) il < v_signs_vec.size() ? v_signs_vec[il] : nullptr;
 
     if (k_rot) {
+        if (k_signs) {
+            ggml_tensor * q_signs = is_compact
+                ? ggml_view_1d(ctx0, k_signs, q_cur->ne[0], 0)
+                : k_signs;
+            q_cur = ggml_mul(ctx0, q_cur, q_signs);
+            if (k_cur) {
+                k_cur = ggml_mul(ctx0, k_cur, k_signs);
+            }
+        }
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
         if (k_cur) {
             k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
         }
     }
-    if (v_rot) {
+    if (v_rot && !is_compact) {
         if (v_cur) {
+            if (v_signs) {
+                v_cur = ggml_mul(ctx0, v_cur, v_signs);
+            }
             v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
         }
     }
-
-    const auto * mctx_iswa = inp->mctx;
-    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
 
     build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
 
@@ -3830,6 +3864,17 @@ static ggml_tensor * build_attn_iswa_impl(
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+        if (v_signs) {
+            const int64_t ne0 = cur->ne[0];
+            const int64_t ne1 = cur->ne[1];
+            const int64_t hd  = hparams.n_embd_head_v(il);
+            ggml_tensor * o_signs = is_compact
+                ? ggml_view_1d(ctx0, v_signs, hd, (size_t) mctx_cur->get_n_rot_k_eq_v() * sizeof(float))
+                : v_signs;
+            cur = ggml_reshape_2d(ctx0, cur, hd, ggml_nelements(cur) / hd);
+            cur = ggml_mul(ctx0, cur, o_signs);
+            cur = ggml_reshape_2d(ctx0, cur, ne0, ne1);
+        }
     }
 
     if (wo) {
@@ -4098,9 +4143,13 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
     inp->self_v_rot = mctx_cur->get_base()->get_v_rot();
+    inp->self_k_signs = mctx_cur->get_base()->get_k_signs();
+    inp->self_v_signs = mctx_cur->get_base()->get_v_signs();
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+    inp->self_k_signs_swa = mctx_cur->get_swa()->get_k_signs();
+    inp->self_v_signs_swa = mctx_cur->get_swa()->get_v_signs();
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }

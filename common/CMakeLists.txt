@@ -74,6 +74,8 @@ add_library(${TARGET}
     common.h
     console.cpp
     console.h
+    declarative-attn.cpp
+    declarative-attn.h
     debug.cpp
     debug.h
     download.cpp

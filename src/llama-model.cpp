@@ -2336,6 +2336,70 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    // inspect attn_k_norm for scalar constants and verify proportional-RoPE K=V compaction
+    if (!no_alloc()) {
+        const char * env_compact_disable = getenv("LLAMA_KV_COMPACT_DISABLE");
+        if (env_compact_disable != nullptr && atoi(env_compact_disable) != 0) {
+            hparams.n_embd_head_k_eq_v_rot = 0;
+        }
+
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            auto & layer = layers[il];
+            if (layer.attn_k_norm && layer.attn_k_norm->type == GGML_TYPE_F32 && layer.attn_k_norm->data) {
+                const int64_t n = ggml_nelements(layer.attn_k_norm);
+                std::vector<float> vals(n);
+                ggml_backend_tensor_get(layer.attn_k_norm, vals.data(), 0, n * sizeof(float));
+                float mn = vals[0];
+                float mx = vals[0];
+                for (int64_t j = 1; j < n; ++j) {
+                    mn = std::min(mn, vals[j]);
+                    mx = std::max(mx, vals[j]);
+                }
+                if (std::isfinite(mn) && std::isfinite(mx) && (mx - mn) <= 1e-7f) {
+                    layer.attn_k_norm_is_scalar = true;
+                    layer.attn_k_norm_scalar    = vals[0];
+                }
+            }
+        }
+
+        if (hparams.n_embd_head_k_eq_v_rot > 0) {
+            bool ok = true;
+            const uint32_t n_rot_pairs = hparams.n_embd_head_k_eq_v_rot / 2;
+            for (uint32_t il = 0; il < hparams.n_layer_all && ok; ++il) {
+                if (hparams.is_swa(il) || !hparams.has_kv(il)) {
+                    continue;
+                }
+                const auto & layer = layers[il];
+                if (layer.wv != nullptr || layer.wqkv != nullptr || !layer.rope_freqs ||
+                        layer.rope_freqs->type != GGML_TYPE_F32 || !layer.rope_freqs->data) {
+                    ok = false;
+                    break;
+                }
+                const int64_t n_pairs = ggml_nelements(layer.rope_freqs);
+                if (n_pairs != (int64_t) hparams.n_embd_head_k(il) / 2 || n_rot_pairs >= (uint32_t) n_pairs) {
+                    ok = false;
+                    break;
+                }
+                std::vector<float> freqs(n_pairs);
+                ggml_backend_tensor_get(layer.rope_freqs, freqs.data(), 0, n_pairs * sizeof(float));
+                for (int64_t j = 0; j < n_pairs; ++j) {
+                    const bool is_unrot = freqs[j] >= 1e20f;
+                    if ((j < (int64_t) n_rot_pairs) == is_unrot) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ok) {
+                LLAMA_LOG_WARN("%s: rope_freqs layout does not match proportional-RoPE prefix; disabling compact K=V cache\n", __func__);
+                hparams.n_embd_head_k_eq_v_rot = 0;
+            } else {
+                LLAMA_LOG_INFO("%s: verified proportional-RoPE K=V compaction (rot=%u / head=%u)\n",
+                        __func__, hparams.n_embd_head_k_eq_v_rot, hparams.n_embd_head_k_full);
+            }
+        }
+    }
+
     return true;
 }
 
@@ -3681,7 +3745,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     mem_other,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    params.type_k_swa,
+                                    params.type_v_swa);
                         } else {
                             res = new llama_kv_cache_iswa(
                                     *this,
@@ -3698,7 +3764,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     nullptr,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    params.type_k_swa,
+                                    params.type_v_swa);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());

@@ -63,12 +63,33 @@ struct llama_kv_cell_ext {
     }
 };
 
+// sorted disjoint half-open [p0, p1) visible position ranges for reversible attention masking
+using llama_pos_ranges_t = std::vector<std::pair<llama_pos, llama_pos>>;
+
+static inline bool llama_pos_in_ranges(const llama_pos_ranges_t & ranges, llama_pos p) {
+    if (ranges.empty()) {
+        return true;
+    }
+    for (const auto & r : ranges) {
+        if (p < r.first) {
+            return false;
+        }
+        if (p < r.second) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // the data of one slice of a ubatch, used to build the cell rows of the kv_rows attention (see ggml_flash_attn_ext_rows)
 struct llama_kv_rows_slice {
     std::vector<llama_seq_id> seq_ids; // the sequences whose cells form the list of the slice
 
     // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
     llama_pos p_min = -1;
+
+    // optional reversible visible position ranges (non-null when filtering cells in kv_rows)
+    const llama_pos_ranges_t * vis_ranges = nullptr;
 };
 
 // meta information about KV cells that can be part of multiple sequences at the same time
@@ -452,9 +473,34 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
+    // number of cells that contain seq_id at a position >= p_min and inside ranges
+    uint32_t seq_n_cells(llama_seq_id seq_id, llama_pos p_min, const llama_pos_ranges_t & ranges) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        if (ranges.empty()) {
+            return p_min < 0 ? seq_n_cells(seq_id) : seq_n_cells(seq_id, p_min);
+        }
+
+        const auto & sp = seq_pos[seq_id];
+        uint32_t n = 0;
+        for (const auto & r : ranges) {
+            const llama_pos lo = std::max(p_min, r.first);
+            if (lo >= r.second) {
+                continue;
+            }
+            auto it0 = sp.lower_bound({ lo, 0 });
+            auto it1 = r.second == std::numeric_limits<llama_pos>::max()
+                ? sp.end()
+                : sp.lower_bound({ r.second, 0 });
+            n += (uint32_t) std::distance(it0, it1);
+        }
+        return n;
+    }
+
     // get the lists of the cells that contain any of the sequences of each slice, in cell order
     // one list of max `n_per_seq` for each slice, padded with -1
-    // the cells of slice s at a position below slices[s].p_min are skipped
+    // the cells of slice s at a position below slices[s].p_min or outside slices[s].vis_ranges are skipped
     LLAMA_ATTRIBUTE_NOINLINE
     void get_seq_cells(const std::vector<llama_kv_rows_slice> & slices, int32_t * data, int64_t n_per_seq) const {
         assert(slices.size() >= 1);
@@ -465,6 +511,7 @@ public:
 
         for (int64_t s = 0; s < n_slices; ++s) {
             const llama_pos pm = slices[s].p_min;
+            const auto * vr = slices[s].vis_ranges;
 
             int32_t * dst = data + s*n_per_seq;
             int32_t * end = dst + n_per_seq;
@@ -480,7 +527,8 @@ public:
 
                 for (uint64_t b = word; b != 0; b &= b - 1) {
                     const int32_t i = 64*w + ctz64(b);
-                    if (pos[i] >= pm) {
+                    const llama_pos pi = pos[i];
+                    if (pi >= pm && (vr == nullptr || llama_pos_in_ranges(*vr, pi))) {
                         GGML_ASSERT(dst < end);
                         *dst++ = i;
                     }

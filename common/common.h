@@ -363,6 +363,8 @@ struct common_params_speculative_draft {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for SWA K (GGML_TYPE_COUNT = inherit)
+    ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for SWA V (GGML_TYPE_COUNT = inherit)
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -615,6 +617,8 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for SWA K (GGML_TYPE_COUNT = inherit)
+    ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for SWA V (GGML_TYPE_COUNT = inherit)
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
@@ -663,6 +667,8 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    bool    declarative_attn    = false; // Declarative Attention dynamic KV chunk masking (arXiv:2609.02737)
+    int32_t da_chunk_size       = 2000;  // target token count per context chunk for Declarative Attention
 
     // llama-connect params
     bool        server_connect      = false;

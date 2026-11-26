@@ -27,11 +27,19 @@ struct llama_adapter_cvec {
             int32_t il_start,
             int32_t il_end);
 
+    bool is_initialized() const { return !tensors.empty(); }
+    int32_t get_layer_start() const { return layer_start; }
+    int32_t get_layer_end() const { return layer_end; }
+    llama_cvec_mode get_mode() const { return mode; }
+    void set_mode(llama_cvec_mode m) { mode = m; }
+    uint32_t get_n_nodes() const;
+
 private:
     bool init(const llama_model & model);
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
+    llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD;
 
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;

@@ -1468,6 +1468,18 @@ void llama_batch_ext_clear(llama_batch_ext * batch) {
     batch->clear();
 }
 
+int32_t llama_batch_ext_n_tokens(const llama_batch_ext * batch) {
+    return batch ? (int32_t) batch->tokens.size() : 0;
+}
+
+llama_seq_id llama_batch_ext_get_seq_id(const llama_batch_ext * batch, int32_t idx) {
+    if (!batch || idx < 0 || (size_t) idx >= batch->tokens.size()) {
+        return -1;
+    }
+    const auto & seqs = batch->tokens[idx].seq_ids;
+    return seqs.empty() ? -1 : *seqs.begin();
+}
+
 int32_t llama_batch_ext_add(llama_batch_ext * batch, llama_seq_id seq_id) {
     return batch->add_token(seq_id);
 }

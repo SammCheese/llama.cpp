@@ -405,6 +405,8 @@ extern "C" {
 
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
+        enum ggml_type type_k_swa; // data type for SWA K cache (GGML_TYPE_COUNT = inherit type_k)
+        enum ggml_type type_v_swa; // data type for SWA V cache (GGML_TYPE_COUNT = inherit type_v)
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
@@ -759,6 +761,12 @@ extern "C" {
             size_t n_adapters,
             float * scales);
 
+    enum llama_cvec_mode {
+        LLAMA_CVEC_MODE_ADD             = 0,
+        LLAMA_CVEC_MODE_NORM_PRESERVING = 1,
+        LLAMA_CVEC_MODE_CLAMPED         = 2,
+    };
+
     // Apply a loaded control vector to a llama_context, or if data is NULL, clear
     // the currently loaded vector.
     // n_embd should be the size of a single layer's control, and data should point
@@ -772,6 +780,11 @@ extern "C" {
                          int32_t   n_embd,
                          int32_t   il_start,
                          int32_t   il_end);
+
+    // Set how control vectors modify hidden states (additive, norm-preserving, or clamped).
+    LLAMA_API int32_t llama_set_adapter_cvec_mode(
+            struct llama_context * ctx,
+              enum llama_cvec_mode mode);
 
     //
     // Memory
@@ -828,6 +841,20 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1,
                        int d);
+
+    // Position range [p0, p1) for reversible attention masking (p1 < 0 means open-ended to +inf)
+    struct llama_pos_range {
+        llama_pos p0;
+        llama_pos p1;
+    };
+
+    // Restrict attention on global KV layers for seq_id to cells inside at least one [p0, p1) range
+    // without evicting or modifying cached KV data. Pass ranges == NULL or n_ranges == 0 to clear.
+    LLAMA_API bool llama_memory_seq_mask_set(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+    const struct llama_pos_range * ranges,
+                    size_t n_ranges);
 
     // Returns the smallest position present in the memory for the specified sequence
     // This is typically non-zero only for SWA caches
@@ -1104,6 +1131,10 @@ extern "C" {
                                                int32_t   idx,
                                        const llama_pos * pos);
 
+    // Query token count and primary sequence id of a llama_batch_ext
+    LLAMA_API int32_t      llama_batch_ext_n_tokens  (const struct llama_batch_ext * batch);
+    LLAMA_API llama_seq_id llama_batch_ext_get_seq_id(const struct llama_batch_ext * batch, int32_t idx);
+
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
     // Return values are the same as llama_decode()
@@ -1136,6 +1167,9 @@ extern "C" {
 
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+
+    // Set or clear eval callback on an existing context
+    LLAMA_API void llama_set_eval_callback(struct llama_context * ctx, ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
 
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results

@@ -19,6 +19,8 @@ struct llama_memory_params {
     // kv cache
     ggml_type type_k;
     ggml_type type_v;
+    ggml_type type_k_swa = GGML_TYPE_COUNT;
+    ggml_type type_v_swa = GGML_TYPE_COUNT;
 
     // use full-size SWA cache
     bool swa_full;
@@ -144,6 +146,13 @@ struct llama_memory_i {
     virtual void seq_keep(llama_seq_id seq_id) = 0;
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
+
+    virtual bool seq_mask_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(ranges);
+        GGML_UNUSED(n_ranges);
+        return false;
+    }
 
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;

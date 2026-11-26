@@ -143,6 +143,8 @@ public:
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
+    bool seq_mask_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) override;
+
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
@@ -165,6 +167,9 @@ public:
 
     ggml_type type_k() const;
     ggml_type type_v() const;
+
+    bool     is_compact_k_eq_v() const { return compact_k_eq_v; }
+    uint32_t get_n_rot_k_eq_v()  const { return n_rot_k_eq_v; }
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
@@ -241,6 +246,8 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+    std::vector<ggml_tensor *> get_k_signs() const;
+    std::vector<ggml_tensor *> get_v_signs() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -291,6 +298,9 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        ggml_tensor * k_signs = nullptr;
+        ggml_tensor * v_signs = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -303,9 +313,13 @@ private:
 
     const bool is_indexer = false;
 
-    // env: LLAMA_ATTN_ROT_DISABLE
+    bool     compact_k_eq_v = false;
+    uint32_t n_rot_k_eq_v   = 0;
+
+    // env: LLAMA_ATTN_ROT_DISABLE, LLAMA_ATTN_ROT_SIGNS
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
+    bool     attn_rot_signs = false;
 
     // if all layers participating in the cache have constant head size, the value is stored here
     // otherwise the value is -1
@@ -343,6 +357,9 @@ private:
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
+    // per-sequence reversible visible position ranges (empty = all positions visible)
+    std::vector<llama_pos_ranges_t> seq_vis_ranges;
+
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
 
@@ -362,6 +379,7 @@ private:
                     ggml_tensor * k,
                     ggml_tensor * shift,
                     ggml_tensor * rot,
+                    ggml_tensor * signs,
                        uint32_t   il) const;
 
     ggml_cgraph * build_graph_shift(
@@ -432,6 +450,9 @@ public:
     ggml_type type_k() const;
     ggml_type type_v() const;
 
+    bool     is_compact_k_eq_v() const { return kv->is_compact_k_eq_v(); }
+    uint32_t get_n_rot_k_eq_v()  const { return kv->get_n_rot_k_eq_v(); }
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
@@ -456,6 +477,8 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+    std::vector<ggml_tensor *> get_k_signs() const;
+    std::vector<ggml_tensor *> get_v_signs() const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

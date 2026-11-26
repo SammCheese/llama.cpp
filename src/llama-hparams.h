@@ -94,6 +94,10 @@ struct llama_hparams {
     uint32_t n_embd_head_k_swa;
     uint32_t n_embd_head_v_swa;
 
+    // compact K=V cache for proportional-RoPE layers where V = rms_norm(K_proj) (arXiv:2611.23035)
+    // rotated dims per head (e.g. 128 for Gemma 4 global layers); 0 = disabled
+    uint32_t n_embd_head_k_eq_v_rot = 0;
+
     // different RoPE dimensions for full_attention and SWA layers
     uint32_t n_rot_full;
     uint32_t n_rot_swa;

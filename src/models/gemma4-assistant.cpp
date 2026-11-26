@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-cache-iswa.h"
 
 void llama_model_gemma4_assistant::load_arch_hparams(llama_model_loader & ml) {
     hparams.n_embd_inp_impl = hparams.n_embd_out();
@@ -145,8 +146,58 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
         Qcur = build_rope(Qcur, inp_pos, il);
         cb(Qcur, "Qcur_pos", il);
 
-        cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
-                Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+        const bool is_compact = !hparams.is_swa(il) && inp_attn->mctx->get_base()->is_compact_k_eq_v();
+        if (is_compact) {
+            const int64_t n_rot      = inp_attn->mctx->get_base()->get_n_rot_k_eq_v();
+            const int64_t half_head  = n_embd_head / 2;
+            const int64_t half_rot   = n_rot / 2;
+            const int64_t half_unrot = half_head - half_rot;
+
+            const int il_other    = (int) model_other->hparams.n_layer() - 1;
+            const int il_other_kv = (int) model_other->hparams.kv_source(il_other);
+            const bool k_scalar   = model_other->layers[il_other_kv].attn_k_norm_is_scalar;
+
+            auto slice0 = [&](ggml_tensor * x, int64_t off, int64_t len) -> ggml_tensor * {
+                return ggml_view_3d(ctx0, x, len, x->ne[1], x->ne[2], x->nb[1], x->nb[2], (size_t) off * ggml_element_size(x));
+            };
+
+            if (k_scalar) {
+                Qcur = ggml_scale(ctx0, Qcur, model_other->layers[il_other_kv].attn_k_norm_scalar);
+            }
+
+            ggml_tensor * q_a = slice0(Qcur, 0,                    half_rot);
+            ggml_tensor * q_b = slice0(Qcur, half_rot,             half_unrot);
+            ggml_tensor * q_c = slice0(Qcur, half_head,            half_rot);
+            ggml_tensor * q_d = slice0(Qcur, half_head + half_rot, half_unrot);
+
+            if (!k_scalar && model_other->layers[il_other_kv].attn_k_norm) {
+                ggml_tensor * w = model_other->layers[il_other_kv].attn_k_norm;
+                q_b = ggml_mul(ctx0, ggml_cont(ctx0, q_b), ggml_view_1d(ctx0, w, half_unrot, (size_t) half_rot * ggml_element_size(w)));
+                q_d = ggml_mul(ctx0, ggml_cont(ctx0, q_d), ggml_view_1d(ctx0, w, half_unrot, (size_t) (half_head + half_rot) * ggml_element_size(w)));
+            }
+
+            Qcur = ggml_concat(ctx0,
+                    ggml_concat(ctx0, q_a, q_c, 0),
+                    ggml_concat(ctx0, q_b, q_d, 0), 0);
+
+            cur = build_attn(inp_attn, nullptr, nullptr, nullptr,
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+
+            // un-permute attention output [O_B | O_D | O_A | O_C] -> [O_A | O_B | O_C | O_D] before wo
+            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+            ggml_tensor * o_b = slice0(cur, 0,                         half_unrot);
+            ggml_tensor * o_d = slice0(cur, half_unrot,                half_unrot);
+            ggml_tensor * o_a = slice0(cur, 2 * half_unrot,            half_rot);
+            ggml_tensor * o_c = slice0(cur, 2 * half_unrot + half_rot, half_rot);
+            cur = ggml_concat(ctx0,
+                    ggml_concat(ctx0, o_a, o_b, 0),
+                    ggml_concat(ctx0, o_c, o_d, 0), 0);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+            cur = build_lora_mm(model.layers[il].wo, cur);
+        } else {
+            cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+        }
 
         if (il == n_layer_nextn - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);

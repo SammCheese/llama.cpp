@@ -414,6 +414,8 @@ public:
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
+    std::vector<ggml_tensor *> self_k_signs;
+    std::vector<ggml_tensor *> self_v_signs;
 
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
@@ -570,9 +572,13 @@ public:
 
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
+    std::vector<ggml_tensor *> self_k_signs;
+    std::vector<ggml_tensor *> self_v_signs;
 
     std::vector<ggml_tensor *> self_k_rot_swa;
     std::vector<ggml_tensor *> self_v_rot_swa;
+    std::vector<ggml_tensor *> self_k_signs_swa;
+    std::vector<ggml_tensor *> self_v_signs_swa;
 
     const llama_hparams hparams;
     const llama_cparams cparams;

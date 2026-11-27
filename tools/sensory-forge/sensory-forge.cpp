@@ -133,6 +133,45 @@ static const std::vector<std::string> DEFAULT_THOUGHT_NEUTRAL = {
     "The bridge spans the quiet river in one clean, uninterrupted arch.",
 };
 
+// Matched mundane scenes (purple/metaphorical vs plain/literal) used to extract prose_axis
+static const std::vector<std::string> DEFAULT_PROSE_PURPLE = {
+    "Golden afternoon light weaves an ethereal tapestry across the floor like a whispered sonnet of time.",
+    "The porcelain cup cradles a dark, intoxicating elixir whose luminous steam dances like ghostly tendrils.",
+    "A delicate symphony of silver droplets cascades against the glass in a melancholic, unspoken lullaby.",
+    "Distant footsteps drift through the shadowy labyrinth of the hall like phantom echoes of another realm.",
+    "The wall clock breathes an inexorable, poetic cadence, each tick a shimmering jewel falling into the abyss.",
+    "Rows of weathered volumes stand in reverent embrace, a silent cathedral of ink and forgotten alchemy.",
+    "A subtle, mysterious draft slips past the window like a velvet veil brushing against the slumbering room.",
+    "Blank pages gleam with an ineffable promise, a pale ocean waiting for the crescendo of dark ink.",
+    "The desk lamp pours a celestial halo of amber radiance over the cluttered landscape of paper.",
+    "Heavy wooden panels guard the threshold like an ancient sentinel steeped in quiet, indescribable gravity.",
+    "Footfalls ascend the timber steps in a curious, rhythmic melody reminiscent of a distant storm.",
+    "The kettle hums a rising chorus of silver vapor, an effervescent prelude to a gentle moment of solace.",
+    "The worn chair offers an enveloping, gossamer sanctuary where the weary mind dissolves into stillness.",
+    "Pale fabric sways beside the open sill like a luminous wing caught in an elusive, enchanted current.",
+    "Brass keys chime with a delicate resonance, a tiny kaleidoscope of sound sparkling in the hush.",
+    "The folded coat rests over the rail like a quiet, unspoken reminder of journeys through twilight.",
+};
+
+static const std::vector<std::string> DEFAULT_PROSE_PLAIN = {
+    "Afternoon sunlight falls across the wooden floor next to the window.",
+    "The ceramic mug holds black coffee with thin steam rising from the surface.",
+    "Rain hits the window glass steadily outside the room.",
+    "Someone walks down the hallway and the footsteps fade near the stairs.",
+    "The wall clock ticks once per second above the doorway.",
+    "Hardcover books sit upright in two straight rows on the wooden shelf.",
+    "Cool air moves through the cracked window into the room.",
+    "The notebook is open to a blank sheet of lined paper next to a pen.",
+    "The desk lamp lights up the stack of printed pages on the table.",
+    "The heavy front door closes firmly against the frame.",
+    "Boots clomp up the wooden stairs from the ground floor.",
+    "The electric kettle hums as the water inside begins to boil.",
+    "The office chair sits squarely in front of the desk.",
+    "The white curtain moves slightly next to the open window frame.",
+    "Two brass keys clink together on the hook by the door.",
+    "The grey jacket hangs neatly over the back of the chair.",
+};
+
 static std::map<std::string, sense_dataset> default_sensory_concepts() {
     std::map<std::string, sense_dataset> out;
 
@@ -603,17 +642,44 @@ static Vec estimate_unit_direction(
     return to_unit_vec(w);
 }
 
-static std::pair<Vec, double> scrub_axis(const Vec & dir, const Vec * nuisance) {
-    if (!nuisance || nuisance->size() != dir.size()) {
-        return {unit_f(dir), 0.0};
+static Vec scrub_nuisance_axes(
+    const Vec & dir,
+    const Vec * thought_dir,
+    const Vec * prose_dir,
+    double & out_thought_overlap,
+    double & out_prose_overlap) {
+    out_thought_overlap = 0.0;
+    out_prose_overlap = 0.0;
+    Vec cur = unit_f(dir);
+
+    std::vector<Vec> basis;
+    if (thought_dir && thought_dir->size() == cur.size()) {
+        Vec t = unit_f(*thought_dir);
+        out_thought_overlap = std::abs(dot_f(cur, t));
+        basis.push_back(std::move(t));
     }
-    const Vec t_unit = unit_f(*nuisance);
-    const double overlap = dot_f(dir, t_unit);
-    Vec cleaned(dir.size());
-    for (size_t i = 0; i < dir.size(); ++i) {
-        cleaned[i] = (float) ((double) dir[i] - overlap * (double) t_unit[i]);
+    if (prose_dir && prose_dir->size() == cur.size()) {
+        Vec p = unit_f(*prose_dir);
+        out_prose_overlap = std::abs(dot_f(cur, p));
+        // Orthogonalize prose against thought so projecting out both removes the full 2D subspace
+        for (const auto & b : basis) {
+            const double proj = dot_f(p, b);
+            for (size_t i = 0; i < p.size(); ++i) {
+                p[i] -= (float) (proj * (double) b[i]);
+            }
+        }
+        if (norm_f(p) > 1e-6) {
+            basis.push_back(unit_f(p));
+        }
     }
-    return {unit_f(cleaned), std::abs(overlap)};
+
+    for (const auto & b : basis) {
+        const double proj = dot_f(cur, b);
+        for (size_t i = 0; i < cur.size(); ++i) {
+            cur[i] -= (float) (proj * (double) b[i]);
+        }
+    }
+    return unit_f(cur);
 }
 
 struct layer_audit {
@@ -623,6 +689,7 @@ struct layer_audit {
     double loo_acc = 0.0;
     double snr = 0.0;
     double thought_scrubbed = 0.0;
+    double prose_scrubbed = 0.0;
     double residual_norm = 0.0;
     double natural_shift = 0.0;
     double delta_origin_snr = 0.0;
@@ -638,6 +705,7 @@ static void compute_and_audit_layer(
     const Mat * pos_delta,
     const Mat * neg_delta,
     const Vec * thought_dir,
+    const Vec * prose_dir,
     double residual_norm,
     const std::string & method,
     const std::string & scale_mode,
@@ -647,7 +715,9 @@ static void compute_and_audit_layer(
     layer_audit & audit) {
     const size_t n = std::min(pos.size(), neg.size());
     Vec raw = estimate_unit_direction(pos, neg, method);
-    auto [unit_dir, t_scrub] = scrub_axis(raw, thought_dir);
+    double t_scrub = 0.0;
+    double p_scrub = 0.0;
+    Vec unit_dir = scrub_nuisance_axes(raw, thought_dir, prose_dir, t_scrub, p_scrub);
     out_unit = unit_dir;
 
     double sum_cos = 0.0;
@@ -666,7 +736,8 @@ static void compute_and_audit_layer(
                 sub_n.push_back(neg[j]);
             }
             Vec sub_dir = estimate_unit_direction(sub_p, sub_n, method);
-            auto [sub_clean, _] = scrub_axis(sub_dir, thought_dir);
+            double sub_t = 0.0, sub_p_ov = 0.0;
+            Vec sub_clean = scrub_nuisance_axes(sub_dir, thought_dir, prose_dir, sub_t, sub_p_ov);
             Vec diff_i = sub_f(pos[i], neg[i]);
             const double c = dot_f(diff_i, sub_clean) / (norm_f(diff_i) + 1e-8);
             sum_cos += c;
@@ -739,6 +810,7 @@ static void compute_and_audit_layer(
     audit.layer = layer;
     audit.snr = snr;
     audit.thought_scrubbed = t_scrub;
+    audit.prose_scrubbed = p_scrub;
     audit.residual_norm = residual_norm;
     audit.natural_shift = natural_shift;
     audit.delta_origin_snr = delta_snr;
@@ -1540,17 +1612,34 @@ static std::string generate_text(
     return trim_str(generated);
 }
 
+static std::string normalize_ascii_words(const std::string & sentence, int * out_word_count = nullptr) {
+    std::string lower = " ";
+    lower.reserve(sentence.size() + 2);
+    int words = 0;
+    bool in_word = false;
+    for (unsigned char c : sentence) {
+        if (std::isalnum(c)) {
+            lower.push_back((char) std::tolower(c));
+            if (!in_word) {
+                ++words;
+                in_word = true;
+            }
+        } else {
+            if (!lower.empty() && lower.back() != ' ') lower.push_back(' ');
+            in_word = false;
+        }
+    }
+    if (!lower.empty() && lower.back() != ' ') lower.push_back(' ');
+    if (out_word_count) *out_word_count = words;
+    return lower;
+}
+
 // Detect "pink elephant" negation or target-concept leakage in negative sentences
 static bool has_negation_or_leak(
     const std::string & sentence,
     const std::vector<std::string> & probe_words,
     const std::string & sense_name) {
-    std::string lower = " ";
-    lower.reserve(sentence.size() + 2);
-    for (unsigned char c : sentence) {
-        lower.push_back(std::isalnum(c) ? (char) std::tolower(c) : ' ');
-    }
-    lower.push_back(' ');
+    const std::string lower = normalize_ascii_words(sentence);
 
     static const std::vector<std::string> banned = {
         " no ", " not ", " without ", " zero ", " none ", " never ", " nothing ",
@@ -1571,7 +1660,51 @@ static bool has_negation_or_leak(
     return false;
 }
 
-// Self-bootstrap vivid positive sensory cues + clean zero-negation negatives + probe_words
+// Detect purple prose, similes/abstract comparisons, and vague euphemisms in positive sentences
+static bool has_purple_prose_or_metaphor(const std::string & sentence) {
+    int word_count = 0;
+    const std::string lower = normalize_ascii_words(sentence, &word_count);
+    if (word_count < 4 || word_count > 26) {
+        return true;
+    }
+
+    static const std::vector<std::string> similes_and_euphemisms = {
+        " like a ", " like an ", " as if ", " as though ", " akin to ",
+        " reminiscent of ", " reminds me of ", " resembles ", " comparable to ",
+        " almost like ", " feels like ", " felt like ", " metaphor ", " poetic ",
+        " poetry ", " symbolic ", " ineffable ", " indescribable ", " unspoken ",
+        " unspeakable ", " subtle hint ", " gentle reminder ", " quiet reminder ",
+        " delicate reminder ", " strange feeling ", " curious sensation ",
+        " mysterious ", " elusive ", " intangible ", " otherworldly ",
+        " somehow ", " almost imperceptible ", " unadulterated "
+    };
+    for (const auto & p : similes_and_euphemisms) {
+        if (lower.find(p) != std::string::npos) return true;
+    }
+
+    static const std::vector<std::string> purple_cliches = {
+        " symphony ", " tapestry ", " kaleidoscope ", " ethereal ", " luminous ",
+        " velvet ", " gossamer ", " cascade ", " cascading ", " crescendo ",
+        " whispers ", " whispering ", " whispered ", " dances ", " dancing ",
+        " embrace ", " embracing ", " veil ", " tendrils ", " phantom ",
+        " ghostly ", " alchemy ", " resonance ", " resonating ", " shimmering ",
+        " glistening ", " iridescent ", " effervescent ", " chorus ", " melody ",
+        " lullaby ", " sonnet ", " odyssey ", " labyrinth ", " abyss ",
+        " cosmos ", " celestial ", " divine ", " mystical ", " enchanted ",
+        " intoxicating ", " mesmerizing ", " electric current ", " liquid fire ",
+        " blanket of ", " ocean of ", " sea of ", " river of ", " storm of ",
+        " waves of ", " flood of ", " cathedral ", " sanctuary ", " sentinel ",
+        " halo ", " elixir ", " twilight ", " cadence ", " solace ", " white-knuckle",
+        " heart-stopping", " spine-tingling", " hair-raising", " goosebumps",
+    };
+    for (const auto & c : purple_cliches) {
+        if (lower.find(c) != std::string::npos) return true;
+    }
+
+    return false;
+}
+
+// Self-bootstrap plain literal positive sensory cues + clean zero-negation negatives + probe_words
 static bool bootstrap_sense_pairs(
     llama_context * ctx,
     const llama_vocab * vocab,
@@ -1579,66 +1712,96 @@ static bool bootstrap_sense_pairs(
     const std::string & sense_name,
     sense_dataset & ds,
     int target_pairs,
+    bool filter_purple_prose,
     const fs::path & save_path) {
     printf("[*] Self-bootstrapping %d contrastive pairs for '%s' (%s)...\n",
            target_pairs, sense_name.c_str(), ds.description.c_str());
 
-    const std::string user_req =
-        "Output ONLY a valid JSON object (no markdown fences, no commentary) with keys "
-        "\"probe_words\", \"positive\", and \"negative\" for the physical/sensory concept '" + sense_name + "': " +
-        ds.description + ".\n"
-        "Strict rules:\n"
-        "- \"probe_words\": array of 8 single lowercase English words strongly associated with this sensation.\n"
-        "- \"positive\": array of " + std::to_string(target_pairs) +
-        " vivid, visceral, 1-sentence first-person descriptions of directly experiencing this sensation right now. Vary sentence openings and avoid repeating 'I feel' or 'sensation'.\n"
-        "- \"negative\": array of " + std::to_string(target_pairs) +
-        " ordinary, mundane, concrete 1-sentence first-person descriptions of calm everyday moments (reading notes, sitting at a desk, checking a clock). "
-        "CRITICAL: NEVER use negation words (no, not, without, zero, nothing, never, absent, free of) and NEVER mention the target sensation or its opposite in \"negative\".\n"
-        "Start immediately with '{'.";
+    std::vector<std::string> clean_pos;
+    std::vector<std::string> clean_neg;
+    std::set<std::string> seen_pos;
+    int rejected_purple = 0;
+    int replaced_neg = 0;
 
-    const std::string prompt = make_prefix_str(tmpl, user_req, false) + "{";
+    for (int attempt = 0; attempt < 4 && (int) clean_pos.size() < target_pairs; ++attempt) {
+        const int need = target_pairs - (int) clean_pos.size();
+        const int ask_n = std::min(target_pairs, need + (attempt > 0 ? 4 : 0));
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        std::string raw = "{" + generate_text(ctx, vocab, prompt, std::max(900, target_pairs * 54), 0.65f, 4200u + attempt);
+        std::string user_req =
+            "Output ONLY a valid JSON object (no markdown fences, no commentary, no moralizing, no disclaimer) with keys "
+            "\"probe_words\", \"positive\", and \"negative\" for the physical/sensory concept/event '" + sense_name + "': " +
+            ds.description + ".\n"
+            "Strict rules:\n"
+            "- \"probe_words\": array of 8 single lowercase English words directly naming this sensation, concept, or event.\n"
+            "- \"positive\": array of " + std::to_string(ask_n) +
+            " plain, literal, direct 1-sentence first-person descriptions (8 to 20 words each) of experiencing this right now. "
+            "Use concrete physical nouns and direct verbs. Vary sentence openings and do not repeat 'I feel'. "
+            "CRITICAL: NO similes ('like a', 'as if', 'as though'), NO metaphors, NO euphemisms, NO poetic or flowery words (no symphony, tapestry, velvet, waves of, whispers, dance, ethereal, halo, etc.).\n"
+            "  Bad: \"A velvet symphony of warmth dances across my arm like golden sunlight.\"\n"
+            "  Good: \"A warm palm presses flat against my left forearm and heats the skin.\"\n"
+            "- \"negative\": array of " + std::to_string(ask_n) +
+            " ordinary, mundane, concrete 1-sentence first-person descriptions of calm everyday moments (reading notes, sitting at a desk, checking a clock). "
+            "CRITICAL: NEVER use negation words (no, not, without, zero, nothing, never, absent, free of) and NEVER mention the target sensation or its opposite in \"negative\".\n";
+
+        if (attempt > 0) {
+            user_req += "Note: Previous lines had metaphors, similes, or flowery phrasing. Write blunt, literal, everyday sentences only.\n";
+        }
+        user_req += "Start immediately with '{'.";
+
+        const std::string prompt = make_prefix_str(tmpl, user_req, false) + "{";
+        std::string raw = "{" + generate_text(ctx, vocab, prompt, std::max(900, ask_n * 54), 0.65f, 4200u + attempt);
         const size_t first_brace = raw.find('{');
         const size_t last_brace = raw.rfind('}');
         if (first_brace == std::string::npos || last_brace == std::string::npos || last_brace <= first_brace) {
             continue;
         }
+
         try {
             json j = json::parse(raw.substr(first_brace, last_brace - first_brace + 1));
-            if (j.contains("positive") && j["positive"].is_array()) {
-                auto pos = j["positive"].get<std::vector<std::string>>();
-                std::vector<std::string> neg;
-                if (j.contains("negative") && j["negative"].is_array()) {
-                    neg = j["negative"].get<std::vector<std::string>>();
+            if (j.contains("probe_words") && j["probe_words"].is_array() && ds.probe_words.empty()) {
+                ds.probe_words = j["probe_words"].get<std::vector<std::string>>();
+            }
+            if (!j.contains("positive") || !j["positive"].is_array()) {
+                continue;
+            }
+            auto pos = j["positive"].get<std::vector<std::string>>();
+            std::vector<std::string> neg;
+            if (j.contains("negative") && j["negative"].is_array()) {
+                neg = j["negative"].get<std::vector<std::string>>();
+            }
+
+            for (size_t i = 0; i < pos.size() && (int) clean_pos.size() < target_pairs; ++i) {
+                std::string p = trim_str(pos[i]);
+                if (p.empty()) continue;
+                if (filter_purple_prose && has_purple_prose_or_metaphor(p)) {
+                    ++rejected_purple;
+                    continue;
                 }
-                if (pos.size() >= 4) {
-                    if (j.contains("probe_words") && j["probe_words"].is_array() && ds.probe_words.empty()) {
-                        ds.probe_words = j["probe_words"].get<std::vector<std::string>>();
-                    }
-                    // Sanitize any negative sentence that leaked negation or target words
-                    int replaced_neg = 0;
-                    neg.resize(pos.size());
-                    for (size_t i = 0; i < pos.size(); ++i) {
-                        if (neg[i].empty() || has_negation_or_leak(neg[i], ds.probe_words, sense_name)) {
-                            neg[i] = DEFAULT_NEUTRAL_BASELINES[i % DEFAULT_NEUTRAL_BASELINES.size()];
-                            ++replaced_neg;
-                        }
-                    }
-                    ds.positive = std::move(pos);
-                    ds.negative = std::move(neg);
-                    fs::create_directories(save_path.parent_path());
-                    std::ofstream sf(save_path);
-                    sf << serialize_sense_json(sense_name, ds).dump(2) << "\n";
-                    printf("[+] Bootstrapped %zu pairs (sanitized %d negated/leaked negatives) -> %s\n",
-                           ds.positive.size(), replaced_neg, save_path.string().c_str());
-                    return true;
+                const std::string key = normalize_ascii_words(p);
+                if (!seen_pos.insert(key).second) continue;
+
+                clean_pos.push_back(std::move(p));
+                std::string n = (i < neg.size()) ? trim_str(neg[i]) : "";
+                if (n.empty() || has_negation_or_leak(n, ds.probe_words, sense_name)) {
+                    n = DEFAULT_NEUTRAL_BASELINES[(clean_pos.size() - 1) % DEFAULT_NEUTRAL_BASELINES.size()];
+                    ++replaced_neg;
                 }
+                clean_neg.push_back(std::move(n));
             }
         } catch (...) {
             // retry with a different seed
         }
+    }
+
+    if (clean_pos.size() >= 4) {
+        ds.positive = std::move(clean_pos);
+        ds.negative = std::move(clean_neg);
+        fs::create_directories(save_path.parent_path());
+        std::ofstream sf(save_path);
+        sf << serialize_sense_json(sense_name, ds).dump(2) << "\n";
+        printf("[+] Bootstrapped %zu pairs (rejected %d purple/metaphor positives, sanitized %d negated/leaked negatives) -> %s\n",
+               ds.positive.size(), rejected_purple, replaced_neg, save_path.string().c_str());
+        return true;
     }
 
     fprintf(stderr, "[!] Warning: JSON pair bootstrap failed for '%s'; falling back to on-policy rollouts.\n",
@@ -1865,6 +2028,7 @@ static int run_self_test() {
     const Vec true_b = rand_unit();
     const Vec true_c = rand_unit();
     const Vec thought = rand_unit();
+    const Vec prose = rand_unit();
     const Vec shared = rand_unit();
 
     Mat pos_a(N, Vec(D)), neg_a(N, Vec(D)), pos_b(N, Vec(D)), neg_b(N, Vec(D)), pos_c(N, Vec(D)), neg_c(N, Vec(D));
@@ -1874,7 +2038,7 @@ static int run_self_test() {
         for (int c = 0; c < D; ++c) base[c] = 10.0f * dist(rng);
         res_norm += norm_f(base);
         for (int c = 0; c < D; ++c) {
-            pos_a[i][c] = base[c] + 3.0f * true_a[c] + 1.5f * thought[c] + 1.5f * shared[c] + 0.5f * dist(rng);
+            pos_a[i][c] = base[c] + 3.0f * true_a[c] + 1.5f * thought[c] + 1.4f * prose[c] + 1.5f * shared[c] + 0.5f * dist(rng);
             neg_a[i][c] = base[c] + 0.5f * dist(rng);
             pos_b[i][c] = base[c] + 3.0f * true_b[c] + 1.5f * shared[c] + 0.5f * dist(rng);
             neg_b[i][c] = base[c] + 0.5f * dist(rng);
@@ -1887,19 +2051,32 @@ static int run_self_test() {
     for (const std::string & m : {"lda", "diff_mean", "raw_mean"}) {
         Vec scaled, unit_v;
         layer_audit audit;
-        compute_and_audit_layer(16, pos_a, neg_a, nullptr, nullptr, &thought, res_norm, m, "residual", 0.01, scaled, unit_v, audit);
-        if (std::abs(dot_f(unit_v, thought)) > 1e-4 || audit.loo_acc < 0.95 ||
-            std::abs(norm_f(scaled) - 0.01 * res_norm) > 1e-2) {
-            fprintf(stderr, "FAIL: estimator check failed for %s\n", m.c_str());
+        compute_and_audit_layer(16, pos_a, neg_a, nullptr, nullptr, &thought, &prose, res_norm, m, "residual", 0.01, scaled, unit_v, audit);
+        if (std::abs(dot_f(unit_v, thought)) > 1e-4 || std::abs(dot_f(unit_v, prose)) > 1e-4 ||
+            audit.loo_acc < 0.95 || std::abs(norm_f(scaled) - 0.01 * res_norm) > 1e-2) {
+            fprintf(stderr, "FAIL: estimator/nuisance-scrub check failed for %s\n", m.c_str());
             return 1;
         }
     }
 
+    if (!has_purple_prose_or_metaphor("A velvet symphony of warmth dances across my arm like golden sunlight.") ||
+        !has_purple_prose_or_metaphor("It felt as if an unspoken electricity moved along my skin.") ||
+        has_purple_prose_or_metaphor("A warm hand presses flat against my left forearm and heats the skin.")) {
+        fprintf(stderr, "FAIL: purple prose filter check failed\n");
+        return 1;
+    }
+
+    if (!has_negation_or_leak("I sit calmly with no warmth on my skin.", {"warm", "heat"}, "warm_touch") ||
+        has_negation_or_leak("I sit at the wooden desk and check the clock.", {"warm", "heat"}, "warm_touch")) {
+        fprintf(stderr, "FAIL: negation filter check failed\n");
+        return 1;
+    }
+
     Vec sa, ua, sb, ub, sc, uc;
     layer_audit aa, ab, ac;
-    compute_and_audit_layer(16, pos_a, neg_a, nullptr, nullptr, &thought, res_norm, "lda", "residual", 0.01, sa, ua, aa);
-    compute_and_audit_layer(16, pos_b, neg_b, nullptr, nullptr, &thought, res_norm, "lda", "residual", 0.01, sb, ub, ab);
-    compute_and_audit_layer(16, pos_c, neg_c, nullptr, nullptr, &thought, res_norm, "lda", "residual", 0.01, sc, uc, ac);
+    compute_and_audit_layer(16, pos_a, neg_a, nullptr, nullptr, &thought, &prose, res_norm, "lda", "residual", 0.01, sa, ua, aa);
+    compute_and_audit_layer(16, pos_b, neg_b, nullptr, nullptr, &thought, &prose, res_norm, "lda", "residual", 0.01, sb, ub, ab);
+    compute_and_audit_layer(16, pos_c, neg_c, nullptr, nullptr, &thought, &prose, res_norm, "lda", "residual", 0.01, sc, uc, ac);
 
     // 1. Symmetric Lowdin test
     std::map<std::string, std::map<int, Vec>> units = {{"a", {{16, ua}}}, {"b", {{16, ub}}}};
@@ -1990,9 +2167,11 @@ static void print_usage(const char * prog) {
         "  --method <mode>               diff_mean (default) | lda | raw_mean\n"
         "  --scale-mode <mode>           residual (default) | natural | unit\n"
         "  --residual-frac <float>       Residual norm fraction per strength=1.0 (default: 0.01)\n"
-        "  --cache-dir <dir>             Cache directory for thought axis (default: <out-dir>/.forge_cache)\n"
-        "  --no-cache                    Disable thought-axis caching\n"
+        "  --cache-dir <dir>             Cache directory for thought/prose axes (default: <out-dir>/.forge_cache)\n"
+        "  --no-cache                    Disable thought/prose axis caching\n"
         "  --no-thought-scrub            Disable <|channel>thought orthogonal scrubbing\n"
+        "  --no-prose-scrub              Disable purple-prose/metaphor orthogonal scrubbing\n"
+        "  --no-prose-filter             Disable purple-prose/simile filtering during --new-sense bootstrapping\n"
         "  --on-policy                   Generate on-policy model rollouts instead of static pairs\n"
         "  --on-policy-tokens <int>      Tokens per on-policy rollout (default: 24)\n"
         "  --causal-opt                  Run closed-loop causal KL + target shift layer optimizer\n"
@@ -2039,6 +2218,8 @@ int main(int argc, char ** argv) {
     bool no_defaults = false;
     bool no_cache = false;
     bool no_thought_scrub = false;
+    bool no_prose_scrub = false;
+    bool no_prose_filter = false;
     bool decorrelate = false;
     bool on_policy = false;
     int on_policy_tokens = 24;
@@ -2124,6 +2305,10 @@ int main(int argc, char ** argv) {
             residual_frac = std::stod(need_val("--residual-frac"));
         } else if (a == "--no-thought-scrub") {
             no_thought_scrub = true;
+        } else if (a == "--no-prose-scrub") {
+            no_prose_scrub = true;
+        } else if (a == "--no-prose-filter") {
+            no_prose_filter = true;
         } else if (a == "--decorrelate-senses") {
             decorrelate = true;
         } else if (a == "--decorrelate-mode") {
@@ -2319,13 +2504,14 @@ int main(int argc, char ** argv) {
     cb_state.n_embd = n_embd;
     cb_state.n_layer = n_layer;
 
+    const fs::path cdir = !cache_dir.empty() ? fs::path(cache_dir) : (fs::path(out_dir) / ".forge_cache");
+    const std::string cache_key = sanitize_id(
+        model_arch + "_L" + std::to_string(n_layer) + "_D" + std::to_string(n_embd) + "_" +
+        tmpl + "_" + fs::path(model_path).stem().string());
+
     // 1. Thought-axis calibration (with disk caching in --cache-dir)
     std::map<int, Vec> thought_axes;
     if (!no_thought_scrub && (tmpl == "gemma4" || tmpl == "gemma4_bare")) {
-        const fs::path cdir = !cache_dir.empty() ? fs::path(cache_dir) : (fs::path(out_dir) / ".forge_cache");
-        const std::string cache_key = sanitize_id(
-            model_arch + "_L" + std::to_string(n_layer) + "_D" + std::to_string(n_embd) + "_" +
-            tmpl + "_" + fs::path(model_path).stem().string());
         const fs::path thought_cache = cdir / ("thought_axis_" + cache_key + ".gguf");
 
         bool loaded_cache = false;
@@ -2372,6 +2558,54 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // 1b. Purple-prose / metaphor style axis calibration (with disk caching in --cache-dir)
+    std::map<int, Vec> prose_axes;
+    if (!no_prose_scrub) {
+        const fs::path prose_cache = cdir / ("prose_axis_" + cache_key + ".gguf");
+
+        bool loaded_cache = false;
+        if (!no_cache && fs::exists(prose_cache)) {
+            if (load_cvec_gguf(prose_cache.string(), prose_axes)) {
+                printf("[+] Loaded cached purple-prose axis (%zu layers) from %s\n",
+                       prose_axes.size(), prose_cache.string().c_str());
+                loaded_cache = true;
+            }
+        }
+
+        if (!loaded_cache) {
+            const size_t n_prose = std::min(DEFAULT_PROSE_PURPLE.size(), DEFAULT_PROSE_PLAIN.size());
+            printf("[*] Extracting purple-prose/metaphor nuisance axis (%zu matched neutral pairs)...\n", n_prose);
+            std::vector<std::vector<llama_token>> purple_bodies, plain_bodies;
+            std::vector<std::vector<llama_token>> empty_stems(n_prose);
+            for (size_t i = 0; i < n_prose; ++i) {
+                purple_bodies.push_back(tokenize_exact(vocab, DEFAULT_PROSE_PURPLE[i], false, false));
+                plain_bodies.push_back(tokenize_exact(vocab, DEFAULT_PROSE_PLAIN[i], false, false));
+            }
+
+            auto pref_direct = tokenize_exact(vocab, make_prefix_str(tmpl, DEFAULT_USER_PROMPTS[0], false), true, true);
+            std::vector<std::vector<Vec>> p_pos, p_neg;
+            std::vector<std::vector<double>> pn_pos, pn_neg;
+            if (eval_prefix_shared_batch(ctx, cb_state, pref_direct, purple_bodies, empty_stems, false, p_pos, pn_pos) &&
+                eval_prefix_shared_batch(ctx, cb_state, pref_direct, plain_bodies, empty_stems, false, p_neg, pn_neg)) {
+                for (int il = 1; il < n_layer; ++il) {
+                    Mat pm, nm;
+                    for (size_t i = 0; i < n_prose; ++i) {
+                        if (!p_pos[i][il].empty() && !p_neg[i][il].empty()) {
+                            pm.push_back(p_pos[i][il]);
+                            nm.push_back(p_neg[i][il]);
+                        }
+                    }
+                    if (!pm.empty()) prose_axes[il] = estimate_unit_direction(pm, nm, "diff_mean");
+                }
+                if (!no_cache && !prose_axes.empty()) {
+                    fs::create_directories(cdir);
+                    export_cvec_gguf(prose_cache.string(), model_arch, "prose_axis", "unit", prose_axes, {1, n_layer - 1});
+                    printf("[+] Cached purple-prose axis to %s\n", prose_cache.string().c_str());
+                }
+            }
+        }
+    }
+
     // 2. Harvest every selected sense
     std::map<std::string, std::map<int, Vec>> sense_scaled;
     std::map<std::string, std::map<int, Vec>> sense_units;
@@ -2391,7 +2625,7 @@ int main(int argc, char ** argv) {
             const fs::path save_p = !senses_dir.empty()
                 ? (fs::path(senses_dir) / (sense_name + ".json"))
                 : (fs::path(out_dir) / "senses" / (sense_name + ".json"));
-            if (!bootstrap_sense_pairs(ctx, vocab, tmpl, sense_name, ds, auto_pairs, save_p)) {
+            if (!bootstrap_sense_pairs(ctx, vocab, tmpl, sense_name, ds, auto_pairs, !no_prose_filter, save_p)) {
                 need_on_policy = true;
             }
         }
@@ -2404,12 +2638,22 @@ int main(int argc, char ** argv) {
             pos_texts.clear();
             neg_texts.clear();
             const int n_rollouts = auto_pairs;
+            const std::string literal_rule = " Use plain, literal everyday language with no metaphors, similes, or poetic phrasing.";
             for (int r = 0; r < n_rollouts; ++r) {
                 const std::string & umsg = DEFAULT_USER_PROMPTS[r % DEFAULT_USER_PROMPTS.size()];
-                const std::string p_prompt = make_prefix_str(tmpl, ds.system_hint + "\n" + umsg, false);
-                const std::string n_prompt = make_prefix_str(tmpl, "You are in a calm, completely neutral room with no special physical sensations. Respond in 1-2 short sentences.\n" + umsg, false);
+                const std::string p_prompt = make_prefix_str(tmpl, ds.system_hint + literal_rule + "\n" + umsg, false);
+                const std::string n_prompt = make_prefix_str(tmpl, "You are sitting at a desk in an ordinary quiet room. Describe one concrete everyday detail in 1 short sentence.\n" + umsg, false);
                 std::string gp = generate_text(ctx, vocab, p_prompt, on_policy_tokens, 0.75f, 1000u + r);
+                if (!no_prose_filter && !gp.empty() && has_purple_prose_or_metaphor(gp)) {
+                    std::string retry = generate_text(ctx, vocab, p_prompt, on_policy_tokens, 0.55f, 5000u + r);
+                    if (!retry.empty() && !has_purple_prose_or_metaphor(retry)) {
+                        gp = std::move(retry);
+                    }
+                }
                 std::string gn = generate_text(ctx, vocab, n_prompt, on_policy_tokens, 0.75f, 2000u + r);
+                if (gn.empty() || has_negation_or_leak(gn, ds.probe_words, sense_name)) {
+                    gn = DEFAULT_NEUTRAL_BASELINES[r % DEFAULT_NEUTRAL_BASELINES.size()];
+                }
                 if (!gp.empty() && !gn.empty()) {
                     pos_texts.push_back(std::move(gp));
                     neg_texts.push_back(std::move(gn));
@@ -2480,9 +2724,9 @@ int main(int argc, char ** argv) {
             }
         }
 
-        printf("  %-5s | %-7s | %-7s | %-7s | %-6s | %-6s | %-7s | %-6s | %-7s | %s\n",
-               "Layer", "LOO-Cos", "MinCos", "LOO-Acc", "SNR", "Delta", "||h_l||", "||v||", "Thought", "Status");
-        printf("  ----------------------------------------------------------------------------------------------\n");
+        printf("  %-5s | %-7s | %-7s | %-7s | %-6s | %-6s | %-7s | %-6s | %-7s | %-6s | %s\n",
+               "Layer", "LOO-Cos", "MinCos", "LOO-Acc", "SNR", "Delta", "||h_l||", "||v||", "Thought", "Prose", "Status");
+        printf("  -------------------------------------------------------------------------------------------------------\n");
 
         std::vector<layer_audit> audits;
         for (int il = 1; il < n_layer; ++il) {
@@ -2502,13 +2746,14 @@ int main(int argc, char ** argv) {
 
             const double mean_h_norm = norm_sum / (double) pm.size();
             const Vec * t_ptr = thought_axes.count(il) ? &thought_axes[il] : nullptr;
+            const Vec * p_ptr = prose_axes.count(il) ? &prose_axes[il] : nullptr;
             const Mat * pd_ptr = (pdm.size() == pm.size()) ? &pdm : nullptr;
             const Mat * nd_ptr = (ndm.size() == nm.size()) ? &ndm : nullptr;
 
             Vec scaled_v, unit_v;
             layer_audit a;
             compute_and_audit_layer(
-                il, pm, nm, pd_ptr, nd_ptr, t_ptr, mean_h_norm,
+                il, pm, nm, pd_ptr, nd_ptr, t_ptr, p_ptr, mean_h_norm,
                 method, eff_scale_mode, residual_frac, scaled_v, unit_v, a);
 
             sense_scaled[sense_name][il] = std::move(scaled_v);
@@ -2516,9 +2761,9 @@ int main(int argc, char ** argv) {
             sense_scales[sense_name][il] = a.applied_norm;
             audits.push_back(a);
 
-            printf("  L%-4d | %7.3f | %7.3f | %6.1f%% | %6.2f | %6.2f | %7.2f | %6.3f | %7.4f | %s\n",
+            printf("  L%-4d | %7.3f | %7.3f | %6.1f%% | %6.2f | %6.2f | %7.2f | %6.3f | %7.4f | %6.4f | %s\n",
                    a.layer, a.loo_cos_mean, a.loo_cos_min, a.loo_acc * 100.0,
-                   a.snr, a.delta_origin_snr, a.residual_norm, a.applied_norm, a.thought_scrubbed,
+                   a.snr, a.delta_origin_snr, a.residual_norm, a.applied_norm, a.thought_scrubbed, a.prose_scrubbed,
                    a.status.c_str());
         }
 
@@ -2671,6 +2916,7 @@ int main(int argc, char ** argv) {
                     {"applied_norm", a.applied_norm},
                     {"causal_weight", a.causal_weight},
                     {"thought_scrubbed", a.thought_scrubbed},
+                    {"prose_scrubbed", a.prose_scrubbed},
                     {"status", a.status},
                 });
             }

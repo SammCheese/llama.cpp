@@ -1,3 +1,19 @@
+> [!NOTE]
+> **Fork Notice & AI Disclaimer:** This is a personal fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The fork-specific additions, tooling, and documentation were largely written and iterated on with AI assistance.
+>
+> **What this fork adds over upstream:**
+> - **Compact K=V global KV cache** for Gemma 4 and Gemma 4 Assistant (including overlapping-view CUDA FlashAttention support)
+> - **Independent SWA KV cache quantization types** (`-ctks` / `-ctvs`)
+> - **Declarative Attention** reversible dynamic KV chunk masking (`--declarative-attn`, `--da-chunk-size`)
+> - **Extended Control Vector (`cvec`) engine & C APIs** (zero-stall in-place updates, `norm_preserving`/`clamped` modes, `llama_set_eval_callback`, `llama_batch_ext_*` inspection)
+> - **`llama-sensory-forge`** native C++ control vector harvester, auditor, orthogonalizer, and causal optimizer
+>
+> **Fork Documentation:**
+> - [Differences from upstream llama.cpp](docs/fork-differences.md) - detailed overview of every added feature, CLI flag, and C API
+> - [llama-sensory-forge documentation](tools/sensory-forge/README.md) - control vector harvesting, bootstrapping, review, scrubbing, and optimization guide
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
@@ -70,6 +86,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [cli](tools/cli/README.md)
 - [completion](tools/completion/README.md)
 - [server](tools/server/README.md)
+- [sensory-forge](tools/sensory-forge/README.md)
 - [Text-to-speech (TTS) models](docs/multimodal/tts.md)
 - [GBNF grammars](grammars/README.md)
 

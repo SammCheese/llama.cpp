@@ -1713,7 +1713,8 @@ static bool bootstrap_sense_pairs(
     sense_dataset & ds,
     int target_pairs,
     bool filter_purple_prose,
-    const fs::path & save_path) {
+    const fs::path & save_path,
+    uint32_t seed_offset = 0) {
     printf("[*] Self-bootstrapping %d contrastive pairs for '%s' (%s)...\n",
            target_pairs, sense_name.c_str(), ds.description.c_str());
 
@@ -1734,8 +1735,8 @@ static bool bootstrap_sense_pairs(
             "Strict rules:\n"
             "- \"probe_words\": array of 8 single lowercase English words directly naming this sensation, concept, or event.\n"
             "- \"positive\": array of " + std::to_string(ask_n) +
-            " plain, literal, direct 1-sentence first-person descriptions (8 to 20 words each) of experiencing this right now. "
-            "Use concrete physical nouns and direct verbs. Vary sentence openings and do not repeat 'I feel'. "
+            " plain, literal, direct 1-sentence first-person descriptions (8 to 20 words each) of feeling and experiencing this right now. "
+            "Use concrete physical or sensory nouns and direct verbs. Vary sentence openings and do not repeat 'I feel'. "
             "CRITICAL: NO similes ('like a', 'as if', 'as though'), NO metaphors, NO euphemisms, NO poetic or flowery words (no symphony, tapestry, velvet, waves of, whispers, dance, ethereal, halo, etc.).\n"
             "  Bad: \"A velvet symphony of warmth dances across my arm like golden sunlight.\"\n"
             "  Good: \"A warm palm presses flat against my left forearm and heats the skin.\"\n"
@@ -1749,7 +1750,7 @@ static bool bootstrap_sense_pairs(
         user_req += "Start immediately with '{'.";
 
         const std::string prompt = make_prefix_str(tmpl, user_req, false) + "{";
-        std::string raw = "{" + generate_text(ctx, vocab, prompt, std::max(900, ask_n * 54), 0.65f, 4200u + attempt);
+        std::string raw = "{" + generate_text(ctx, vocab, prompt, std::max(900, ask_n * 54), 0.65f, 4200u + seed_offset + attempt);
         const size_t first_brace = raw.find('{');
         const size_t last_brace = raw.rfind('}');
         if (first_brace == std::string::npos || last_brace == std::string::npos || last_brace <= first_brace) {
@@ -1807,6 +1808,104 @@ static bool bootstrap_sense_pairs(
     fprintf(stderr, "[!] Warning: JSON pair bootstrap failed for '%s'; falling back to on-policy rollouts.\n",
             sense_name.c_str());
     return false;
+}
+
+enum review_action {
+    REVIEW_CONTINUE = 0,
+    REVIEW_REGEN = 1,
+    REVIEW_SKIP = 2,
+    REVIEW_QUIT = 3,
+};
+
+static review_action review_bootstrapped_pairs(
+    const std::string & sense_name,
+    sense_dataset & ds,
+    const fs::path & save_path) {
+    const fs::path abs_path = fs::absolute(save_path);
+
+    printf("\n==============================================================================================\n");
+    printf(" REVIEW BOOTSTRAPPED PAIRS: '%s'\n", sense_name.c_str());
+    printf(" File: %s\n", abs_path.string().c_str());
+    printf("==============================================================================================\n");
+    if (!ds.probe_words.empty()) {
+        printf("  probe_words: ");
+        for (size_t i = 0; i < ds.probe_words.size(); ++i) {
+            printf("%s%s", i > 0 ? ", " : "", ds.probe_words[i].c_str());
+        }
+        printf("\n");
+    }
+    printf("\n  [+] Positives (%zu):\n", ds.positive.size());
+    for (size_t i = 0; i < ds.positive.size(); ++i) {
+        printf("    %2zu. %s\n", i + 1, ds.positive[i].c_str());
+    }
+    printf("\n  [-] Negatives (%zu):\n", ds.negative.size());
+    for (size_t i = 0; i < ds.negative.size(); ++i) {
+        printf("    %2zu. %s\n", i + 1, ds.negative[i].c_str());
+    }
+    printf("\n");
+
+    while (true) {
+        printf("[?] Edit '%s' if needed, then press [Enter]=continue (reloads JSON) | [r]=regenerate | [s]=skip | [q]=quit: ",
+               abs_path.string().c_str());
+        fflush(stdout);
+
+        std::string line;
+        if (!std::getline(std::cin, line)) {
+            printf("\n[*] stdin closed; continuing with saved pairs.\n");
+            return REVIEW_CONTINUE;
+        }
+        std::string cmd = trim_str(line);
+        for (char & ch : cmd) ch = (char) std::tolower((unsigned char) ch);
+
+        if (cmd == "r" || cmd == "regen" || cmd == "regenerate") {
+            ds.positive.clear();
+            ds.negative.clear();
+            ds.probe_words.clear();
+            return REVIEW_REGEN;
+        }
+        if (cmd == "s" || cmd == "skip") {
+            return REVIEW_SKIP;
+        }
+        if (cmd == "q" || cmd == "quit") {
+            return REVIEW_QUIT;
+        }
+        if (!cmd.empty() && cmd != "c" && cmd != "y" && cmd != "continue") {
+            printf("[!] Unknown option '%s'. Use Enter, r, s, or q.\n", cmd.c_str());
+            continue;
+        }
+
+        // Reload JSON from disk so any manual edits take effect
+        std::ifstream rf(abs_path);
+        if (!rf) {
+            fprintf(stderr, "[!] Could not reopen '%s' (fix path/file and press Enter, or 's' to skip).\n",
+                    abs_path.string().c_str());
+            continue;
+        }
+        try {
+            json j;
+            rf >> j;
+            sense_dataset edited = parse_sense_json(j);
+            if (edited.positive.empty()) {
+                fprintf(stderr, "[!] Reloaded JSON has no 'positive' entries; fix and press Enter again.\n");
+                continue;
+            }
+            if (edited.description.empty()) edited.description = ds.description;
+            if (edited.system_hint.empty()) edited.system_hint = ds.system_hint;
+            if (edited.negative.empty()) {
+                edited.negative.resize(edited.positive.size());
+                for (size_t i = 0; i < edited.positive.size(); ++i) {
+                    edited.negative[i] = DEFAULT_NEUTRAL_BASELINES[i % DEFAULT_NEUTRAL_BASELINES.size()];
+                }
+            }
+            ds = std::move(edited);
+            printf("[+] Reloaded %zu positive / %zu negative pairs from %s\n",
+                   ds.positive.size(), ds.negative.size(), abs_path.string().c_str());
+            return REVIEW_CONTINUE;
+        } catch (const std::exception & e) {
+            fprintf(stderr, "[!] JSON parse error in '%s': %s\n    Fix the file and press Enter again.\n",
+                    abs_path.string().c_str(), e.what());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,7 +2258,8 @@ static void print_usage(const char * prog) {
         "  --no-defaults                 Do not include built-in default senses\n"
         "  --only <a,b,...>              Harvest only the specified comma-separated sense names\n"
         "  --new-sense \"name: desc\"      Self-bootstrap a new sense from a 1-line description (repeatable)\n"
-        "  --auto-pairs <int>            Number of contrastive pairs to bootstrap per --new-sense (default: 20)\n\n"
+        "  --auto-pairs <int>            Number of contrastive pairs to bootstrap per --new-sense (default: 20)\n"
+        "  --review-pairs                Pause after bootstrapping to inspect/edit the saved JSON before harvesting\n\n"
         "Harvesting, Calibration & Optimization:\n"
         "  --template <mode>             gemma4 (default) | gemma4_bare | raw\n"
         "  --framing <mode>              state (default: RepE identical assistant tokens) | pair (pos vs neg text)\n"
@@ -2220,6 +2320,7 @@ int main(int argc, char ** argv) {
     bool no_thought_scrub = false;
     bool no_prose_scrub = false;
     bool no_prose_filter = false;
+    bool review_pairs = false;
     bool decorrelate = false;
     bool on_policy = false;
     int on_policy_tokens = 24;
@@ -2287,6 +2388,8 @@ int main(int argc, char ** argv) {
             new_sense_specs.push_back(need_val("--new-sense"));
         } else if (a == "--auto-pairs") {
             auto_pairs = std::max(4, std::stoi(need_val("--auto-pairs")));
+        } else if (a == "--review-pairs") {
+            review_pairs = true;
         } else if (a == "--combine") {
             combine_specs.push_back(need_val("--combine"));
         } else if (a == "--push") {
@@ -2618,6 +2721,7 @@ int main(int argc, char ** argv) {
     if (causal_mode_str == "add") cvec_mode = LLAMA_CVEC_MODE_ADD;
     else if (causal_mode_str == "clamped") cvec_mode = LLAMA_CVEC_MODE_CLAMPED;
 
+    bool user_quit = false;
     for (auto & [sense_name, ds] : concepts) {
         // Auto-bootstrap pairs if this sense has a description but no static pairs yet
         bool need_on_policy = on_policy;
@@ -2625,9 +2729,35 @@ int main(int argc, char ** argv) {
             const fs::path save_p = !senses_dir.empty()
                 ? (fs::path(senses_dir) / (sense_name + ".json"))
                 : (fs::path(out_dir) / "senses" / (sense_name + ".json"));
-            if (!bootstrap_sense_pairs(ctx, vocab, tmpl, sense_name, ds, auto_pairs, !no_prose_filter, save_p)) {
-                need_on_policy = true;
+
+            bool skip_sense = false;
+            uint32_t regen_offset = 0;
+            while (true) {
+                if (!bootstrap_sense_pairs(ctx, vocab, tmpl, sense_name, ds, auto_pairs, !no_prose_filter, save_p, regen_offset)) {
+                    need_on_policy = true;
+                    break;
+                }
+                if (!review_pairs) break;
+
+                review_action act = review_bootstrapped_pairs(sense_name, ds, save_p);
+                if (act == REVIEW_CONTINUE) break;
+                if (act == REVIEW_REGEN) {
+                    regen_offset += 100u;
+                    continue;
+                }
+                if (act == REVIEW_SKIP) {
+                    printf("[*] Skipping '%s'.\n", sense_name.c_str());
+                    skip_sense = true;
+                    break;
+                }
+                if (act == REVIEW_QUIT) {
+                    printf("[*] Exiting before harvesting (saved JSONs remain on disk).\n");
+                    user_quit = true;
+                    break;
+                }
             }
+            if (user_quit) break;
+            if (skip_sense) continue;
         }
 
         std::vector<std::string> pos_texts = ds.positive;
@@ -2785,6 +2915,13 @@ int main(int argc, char ** argv) {
         }
 
         sense_audits[sense_name] = std::move(audits);
+    }
+
+    if (user_quit && sense_scaled.empty()) {
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+        return 0;
     }
 
     // Remove any existing senses that were freshly re-forged in this run

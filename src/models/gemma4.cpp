@@ -363,7 +363,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
             ggml_tensor * KVcur = nullptr;
             if (hparams.has_kv(il)) {
-                ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
+                ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
                 cb(Kcur, "Kcur", il);
                 Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
 
@@ -381,7 +381,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                 KVcur = ggml_concat(ctx0, ggml_concat(ctx0, k_rot, v_unrot, 0), v_rot, 0);
             }
 
-            cur = build_attn(inp_attn, nullptr, nullptr, nullptr,
+            cur = build_attn(inp_attn, nullptr, nullptr, 
                     Qcur, KVcur, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
 
             // un-permute attention output [O_B | O_D | O_A | O_C] -> [O_A | O_B | O_C | O_D] before wo
@@ -394,7 +394,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                     ggml_concat(ctx0, o_a, o_b, 0),
                     ggml_concat(ctx0, o_c, o_d, 0), 0);
             cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_rows);
-            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+            cur = build_lora_mm(model.layers[il].wo, cur);
         } else if (hparams.has_kv(il)) {
             ggml_tensor * Kcur;
             ggml_tensor * Vcur;

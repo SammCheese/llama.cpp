@@ -358,7 +358,9 @@ if __name__ == "__main__":
     p.add_argument("--out-mtp", type=str, default="mtp-gemma-4-26B-A4B-it-opt.gguf")
     p.add_argument("--in-mmproj", type=str, default="mmproj-gemma4-26b-F16.gguf")
     p.add_argument("--out-mmproj", type=str, default="mmproj-gemma4-26b-Q8_0.gguf")
-    
+    p.add_argument("--all", action="store_true", help="Optimize all three GGUF files")
+    p.add_argument("--mtp", action="store_true", help="Optimize MTP GGUF file")
+    p.add_argument("--mmproj", action="store_true", help="Optimize mmproj GGUF file")
     args = p.parse_args()
     if args.in_main and args.out_main:
         optimize_main_gemma4(

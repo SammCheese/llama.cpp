@@ -2,13 +2,14 @@
 
 > **AI Disclaimer:** The fork-specific features, tooling, and documentation described in this document were largely written and iterated on with AI assistance. They are experimental extensions built for personal research and local inference workflows.
 
-This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds five groups of extensions:
+This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds six groups of extensions:
 
 1. **Compact K=V Global KV Cache for Gemma 4 & Gemma 4 Assistant**
 2. **Independent SWA KV Cache Quantization Types (`-ctks` / `-ctvs`)**
 3. **Declarative Attention Dynamic KV Chunk Masking (`--declarative-attn`)**
 4. **Extended Control Vector (`cvec`) Steering Engine & Live Bridge C APIs**
 5. **Native `llama-sensory-forge` Control Vector Harvester & Optimizer Tool**
+6. **Gemma 4 Graph & MoE Cache (`--moe-cache-mib`) Optimizations**
 
 ---
 
@@ -18,11 +19,14 @@ Gemma 4 global attention layers share K and V projections (`wv == nullptr`) and 
 
 - **What changed:** Instead of storing separate full K and V cache tensors (`2 x 512 = 1024` values per KV head), global layers pack `[K_rot | V_unrot | V_rot]` (`512 + 128 = 640` values per KV head) into a single compact KV buffer (~37.5% global KV memory reduction).
   - `K` views `[0..511]` (`[K_rot | V_unrot]`), and `V` views `[128..639]` (`[V_unrot | V_rot]`), sharing the unrotated middle slice directly in memory.
-  - Queries and attention outputs are permuted around attention so the mathematical result matches standard attention (including folding scalar or per-channel `attn_k_norm` on the unrotated slice).
+  - Queries and attention outputs are permuted around attention so the mathematical result matches standard attention; when `attn_k_norm` is a uniform scalar, its factor is folded directly into `kq_scale` (`f_attention_scale * attn_k_norm_scalar`) instead of scaling `Q` before FlashAttention.
+- **Pre-permuted zero-overhead fast path (`*.attention.compact_kv_prepermuted`):**
+  - Optional GGUF boolean key (`LLM_KV_ATTENTION_COMPACT_KV_PREPERMUTED`, e.g. `gemma4.attention.compact_kv_prepermuted` / `gemma4-assistant.attention.compact_kv_prepermuted`) for GGUFs whose global `wq`/`wk` rows and `wo` columns are pre-permuted so rotated channels occupy `[0..n_rot-1]`.
+  - Eliminates all runtime Q and O permute `ggml_concat` ops, reduces KV packing to a single `ggml_concat(K_pos, Vcur[0..n_rot-1])`, makes `rope_freqs.weight` optional, and computes exact equivalent RoPE frequencies in `get_rope_params()` via `n_rot = n_embd_head_k_eq_v_rot` and `freq_base = powf(freq_base, n_rot / d_head)`.
 - **CUDA FlashAttention support:** `ggml/src/ggml-cuda/fattn-common.cuh` detects overlapping offset K/V views (`ggml_cuda_fattn_is_overlapping_kv_view`) so quantized KV caches dequantize the compact buffer once into FP16 scratch space instead of duplicating K and V.
-- **Gemma 4 Assistant support:** `src/models/gemma4-assistant.cpp` applies the matching query/output permutation when cross-attending against a compact Gemma 4 global KV cache.
-- **Activation:** Automatic for compatible Gemma 4 models (`wv == nullptr && wqkv == nullptr && rope_freqs != nullptr` on global layers).
-- **Modified files:** `src/llama-hparams.h`, `src/llama-model.h`, `src/llama-model.cpp`, `src/models/gemma4.cpp`, `src/models/gemma4-assistant.cpp`, `src/llama-kv-cache.h`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.h`, `src/llama-kv-cache-iswa.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `ggml/src/ggml-cuda/fattn-common.cuh`.
+- **Gemma 4 Assistant support:** `src/models/gemma4-assistant.cpp` applies the matching query/output permutation (or the zero-permute fast path when `compact_kv_prepermuted` is set) and scalar `kq_scale` folding when cross-attending against a compact Gemma 4 global KV cache.
+- **Activation:** Automatic for compatible Gemma 4 models (`wv == nullptr && wqkv == nullptr`, and either `rope_freqs != nullptr` or `compact_kv_prepermuted == true` on global layers). Set `LLAMA_KV_COMPACT_DISABLE=1` to disable on unpermuted models.
+- **Modified files:** `src/llama-arch.h`, `src/llama-arch.cpp`, `src/llama-hparams.h`, `src/llama-model.h`, `src/llama-model.cpp`, `src/models/gemma4.cpp`, `src/models/gemma4-assistant.cpp`, `src/llama-kv-cache.h`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.h`, `src/llama-kv-cache-iswa.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `ggml/src/ggml-cuda/fattn-common.cuh`.
 
 ---
 
@@ -92,12 +96,28 @@ Adds a standalone C++ tool (`tools/sensory-forge/`) for harvesting, auditing, sc
 
 ---
 
+## 6. Gemma 4 Graph & MoE Cache (`--moe-cache-mib`) Optimizations
+
+Reduces per-token kernel launch overhead in `gemma4.cpp` and improves hybrid GPU/CPU throughput when running offloaded MoE models with `--moe-cache-mib` and `--moe-cache-cpu-share`.
+
+- **Gemma 4 graph optimizations (`src/models/gemma4.cpp`):**
+  - Guarded `ggml_cont` on fused `wqkv` Q/K/V slices with `if (!ggml_is_contiguous(...))` so single-token decode avoids redundant copies on SWA layers with fused `attn_qkv.weight`.
+  - Made `ffn_gate_inp.scale` optional (`TENSOR_NOT_REQUIRED`): GGUFs with `ffn_gate_inp.scale / sqrt(n_embd)` pre-folded into `ffn_gate_inp.weight` skip both `ggml_mul` and `ggml_scale`; unmodified GGUFs use `build_norm(attn_out, ffn_gate_inp_s)` for CUDA `RMS_NORM+MUL` fusion and apply `1/sqrt(n_embd)` to the smaller `[n_expert]` logits tensor.
+- **MoE cache improvements (`src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`):**
+  - **Dynamic prefill batch cap:** Replaces the fixed `max_batch = 32` lookup limit in `get_slot_map()` with `min(max_batch, max(8, slots_per_layer * 2 / n_expert_used))`, preventing medium prompt prefills (e.g. 9-32 tokens) from thrashing a small VRAM cache while keeping single-token decode and speculative verification (`n_tokens <= 8`) cached.
+  - **Pinned host buffers:** Allocates `slot_map`, `cpu_map`, and D2H `selected_experts` ID readback in pinned device host memory (`ggml_backend_dev_host_buffer_type`) when supported.
+  - **GPU/CPU shared-MLP overlap:** Adds an optional `gpu_overlap` tensor parameter to `build_moe_ffn()` and `llama_moe_cache::build_experts()`. `gemma4.cpp` passes the dense shared MLP (`cur_mlp`) so it executes in the GPU cached-experts split concurrently with CPU-computed MoE cache misses.
+- **Modified files:** `src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `src/models/gemma4.cpp`.
+
+---
+
 ## Summary of New CLI Flags & C APIs
 
 | Area | New CLI Flags / Env Vars | New Public C API Symbols (`include/llama.h`) |
 | --- | --- | --- |
-| Compact Gemma 4 K=V | Automatic on compatible Gemma 4 models | *(internal KV & CUDA FlashAttention optimization)* |
+| Compact Gemma 4 K=V | Automatic (`*.attention.compact_kv_prepermuted` GGUF opt-in, `LLAMA_KV_COMPACT_DISABLE=1` to disable) | *(internal KV & CUDA FlashAttention optimization)* |
 | SWA KV Cache Types | `-ctks` / `--cache-type-k-swa`, `-ctvs` / `--cache-type-v-swa` (`LLAMA_ARG_CACHE_TYPE_{K,V}_SWA`) | `llama_context_params::{type_k_swa, type_v_swa}` |
 | Declarative Attention | `--declarative-attn`, `--da-chunk-size` (`LLAMA_ARG_DECLARATIVE_ATTN`, `LLAMA_ARG_DA_CHUNK_SIZE`) | `struct llama_pos_range`, `llama_memory_seq_mask_set` |
 | Extended cvec & Hooks | Used by `llama-sensory-forge` and runtime steering bridges | `enum llama_cvec_mode`, `llama_set_adapter_cvec_mode`, `llama_set_eval_callback`, `llama_batch_ext_n_tokens`, `llama_batch_ext_get_seq_id` |
 | Sensory Forge | `llama-sensory-forge` CLI (see [README](../tools/sensory-forge/README.md)) | *(uses above C APIs)* |
+| Gemma 4 & MoE Cache | Automatic with `-cmoe` / `--moe-cache-mib` | *(internal graph & MoE cache scheduler optimizations)* |

@@ -403,10 +403,15 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
-    // slot maps in host memory
+    // slot maps in host memory (pinned when supported by the device)
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
     size_t buf_host_size = 0;
+
+    // pinned host buffer for D2H expert ID reads
+    ggml_backend_buffer_ptr buf_ids;
+    int32_t * ids_pinned  = nullptr;
+    size_t    ids_cap     = 0;
 
     // views used by copy_experts
     ggml_context_ptr ctx_views;
@@ -587,7 +592,8 @@ struct llama_moe_cache::impl {
 
         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
 
-        ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft_pinned = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend));
+        ggml_backend_buffer_type_t buft_host = buft_pinned != nullptr ? buft_pinned : ggml_backend_cpu_buffer_type();
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -676,6 +682,16 @@ struct llama_moe_cache::impl {
         if (!no_alloc) {
             ggml_backend_buffer_clear(buf_host.get(), 0xff); // the CPU maps are -1
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
+
+            if (buft_pinned != nullptr) {
+                const size_t want_ids = (size_t) max_batch * (size_t) n_expert_used;
+                const size_t want_ids_bytes = GGML_PAD(want_ids * sizeof(int32_t), 4096);
+                buf_ids.reset(ggml_backend_buft_alloc_buffer(buft_pinned, want_ids_bytes));
+                if (buf_ids) {
+                    ids_pinned = (int32_t *) ggml_backend_buffer_get_base(buf_ids.get());
+                    ids_cap    = want_ids;
+                }
+            }
 
             // zero and unfilled slots keep a unit input scale: activations are divided by it
             for (group & g : groups) {
@@ -766,10 +782,10 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void write_trace(int32_t il, int32_t n_used) {
-        const int32_t rec[3] = { il, n_used, (int32_t) ids.size() };
+    void write_trace(int32_t il, int32_t n_used, const int32_t * ids_ptr, size_t n_ids) {
+        const int32_t rec[3] = { il, n_used, (int32_t) n_ids };
         fwrite(rec, sizeof(int32_t), 3, trace);
-        fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
+        fwrite(ids_ptr, sizeof(int32_t), n_ids, trace);
     }
 
     ~impl() {
@@ -788,7 +804,10 @@ struct llama_moe_cache::impl {
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+        const group & g = groups[l.ig];
+        const int64_t slots_per_layer = std::max<int64_t>(1, g.n_slots / (int64_t) g.layers.size());
+        const int64_t batch_cap = std::min<int64_t>(max_batch, std::max<int64_t>(8, (slots_per_layer * 2) / std::max<int64_t>(1, n_expert_used)));
+        if (n_tokens == 0 || n_tokens > batch_cap || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > g.n_slots) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
@@ -900,14 +919,21 @@ struct llama_moe_cache::impl {
         // a copy of the 1D ids has no source to read the shape from
         const int32_t n_used = l.n_used;
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
-        const int64_t n_tokens = ggml_nelements(sel)/n_used;
+        const size_t  n_sel    = ggml_nelements(sel);
+        const int64_t n_tokens = n_sel/n_used;
 
-        ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        int32_t * ids_ptr = nullptr;
+        if (ids_pinned != nullptr && n_sel <= ids_cap) {
+            ids_ptr = ids_pinned;
+        } else {
+            ids.resize(n_sel);
+            ids_ptr = ids.data();
+        }
+        ggml_backend_tensor_get_async(backend, sel, ids_ptr, 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
         if (trace != nullptr) {
-            write_trace(il, n_used);
+            write_trace(il, n_used, ids_ptr, n_sel);
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
@@ -918,7 +944,7 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids_ptr, n_sel, n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -958,7 +984,7 @@ struct llama_moe_cache::impl {
             }
         }
 
-        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+        stats & st = n_sel <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
@@ -1060,14 +1086,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-        ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const {
+        ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data,
+        ggml_tensor * gpu_overlap) const {
     GGML_ASSERT(lookup.slots != nullptr);
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
     if (lookup.cpu_ids != nullptr) {
         // the cached experts and the misses computed from the host experts, each reads the others as zero
-        // the cached experts come first in the graph, so that they are computed while the misses are
+        // the cached experts (and any independent GPU work) come first in the graph so they overlap with the CPU misses
         ggml_build_forward_expand(g.gf, experts);
+        if (gpu_overlap != nullptr) {
+            ggml_build_forward_expand(g.gf, gpu_overlap);
+        }
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }

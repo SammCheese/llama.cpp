@@ -97,6 +97,8 @@ struct llama_hparams {
     // compact K=V cache for proportional-RoPE layers where V = rms_norm(K_proj) (arXiv:2611.23035)
     // rotated dims per head (e.g. 128 for Gemma 4 global layers); 0 = disabled
     uint32_t n_embd_head_k_eq_v_rot = 0;
+    // true when global layer wq/wk/wo weights are already permuted for compact K=V layout
+    bool     compact_kv_prepermuted = false;
 
     // different RoPE dimensions for full_attention and SWA layers
     uint32_t n_rot_full;

@@ -17,6 +17,10 @@ void llama_model_gemma4_assistant::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_SWA,     hparams.n_embd_head_k_swa);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,   hparams.n_embd_head_v_swa);
+    ml.get_key(LLM_KV_ATTENTION_COMPACT_KV_PREPERMUTED, hparams.compact_kv_prepermuted, false);
+    if (hparams.compact_kv_prepermuted) {
+        hparams.n_embd_head_k_eq_v_rot = hparams.n_embd_head_k_full / 4;
+    }
 }
 
 void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader &) {
@@ -66,8 +70,11 @@ void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader &) {
         layer.out_scale = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1u }, 0);
 
         if (!hparams.is_swa(i)) {
-            layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_embd_head/2 }, rope_freqs_flag);
-            rope_freqs_flag = TENSOR_DUPLICATED;
+            const int rf_flags = rope_freqs_flag | (hparams.compact_kv_prepermuted ? TENSOR_NOT_REQUIRED : 0);
+            layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_embd_head/2 }, rf_flags);
+            if (layer.rope_freqs) {
+                rope_freqs_flag = TENSOR_DUPLICATED;
+            }
         }
 
         layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), { n_embd }, 0);
@@ -149,51 +156,62 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
         const bool is_compact = !hparams.is_swa(il) && inp_attn->mctx->get_base()->is_compact_k_eq_v();
         if (is_compact) {
             const int64_t n_rot      = inp_attn->mctx->get_base()->get_n_rot_k_eq_v();
-            const int64_t half_head  = n_embd_head / 2;
-            const int64_t half_rot   = n_rot / 2;
-            const int64_t half_unrot = half_head - half_rot;
 
             const int il_other    = (int) model_other->hparams.n_layer() - 1;
             const int il_other_kv = (int) model_other->hparams.kv_source(il_other);
             const bool k_scalar   = model_other->layers[il_other_kv].attn_k_norm_is_scalar;
+            const float kq_scale  = k_scalar ? hparams.f_attention_scale * model_other->layers[il_other_kv].attn_k_norm_scalar : hparams.f_attention_scale;
 
             auto slice0 = [&](ggml_tensor * x, int64_t off, int64_t len) -> ggml_tensor * {
                 return ggml_view_3d(ctx0, x, len, x->ne[1], x->ne[2], x->nb[1], x->nb[2], (size_t) off * ggml_element_size(x));
             };
 
-            if (k_scalar) {
-                Qcur = ggml_scale(ctx0, Qcur, model_other->layers[il_other_kv].attn_k_norm_scalar);
+            if (hparams.compact_kv_prepermuted) {
+                if (!k_scalar && model_other->layers[il_other_kv].attn_k_norm) {
+                    ggml_tensor * w = model_other->layers[il_other_kv].attn_k_norm;
+                    ggml_tensor * q_rot   = slice0(Qcur, 0, n_rot);
+                    ggml_tensor * q_unrot = slice0(Qcur, n_rot, n_embd_head - n_rot);
+                    q_unrot = ggml_mul(ctx0, ggml_cont(ctx0, q_unrot), ggml_view_1d(ctx0, w, n_embd_head - n_rot, (size_t) n_rot * ggml_element_size(w)));
+                    Qcur = ggml_concat(ctx0, q_rot, q_unrot, 0);
+                }
+
+                cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
+                        Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, kq_scale, il);
+            } else {
+                const int64_t half_head  = n_embd_head / 2;
+                const int64_t half_rot   = n_rot / 2;
+                const int64_t half_unrot = half_head - half_rot;
+
+                ggml_tensor * q_a = slice0(Qcur, 0,                    half_rot);
+                ggml_tensor * q_b = slice0(Qcur, half_rot,             half_unrot);
+                ggml_tensor * q_c = slice0(Qcur, half_head,            half_rot);
+                ggml_tensor * q_d = slice0(Qcur, half_head + half_rot, half_unrot);
+
+                if (!k_scalar && model_other->layers[il_other_kv].attn_k_norm) {
+                    ggml_tensor * w = model_other->layers[il_other_kv].attn_k_norm;
+                    q_b = ggml_mul(ctx0, ggml_cont(ctx0, q_b), ggml_view_1d(ctx0, w, half_unrot, (size_t) half_rot * ggml_element_size(w)));
+                    q_d = ggml_mul(ctx0, ggml_cont(ctx0, q_d), ggml_view_1d(ctx0, w, half_unrot, (size_t) (half_head + half_rot) * ggml_element_size(w)));
+                }
+
+                Qcur = ggml_concat(ctx0,
+                        ggml_concat(ctx0, q_a, q_c, 0),
+                        ggml_concat(ctx0, q_b, q_d, 0), 0);
+
+                cur = build_attn(inp_attn, nullptr, nullptr,
+                        Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, kq_scale, il);
+
+                // un-permute attention output [O_B | O_D | O_A | O_C] -> [O_A | O_B | O_C | O_D] before wo
+                cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+                ggml_tensor * o_b = slice0(cur, 0,                         half_unrot);
+                ggml_tensor * o_d = slice0(cur, half_unrot,                half_unrot);
+                ggml_tensor * o_a = slice0(cur, 2 * half_unrot,            half_rot);
+                ggml_tensor * o_c = slice0(cur, 2 * half_unrot + half_rot, half_rot);
+                cur = ggml_concat(ctx0,
+                        ggml_concat(ctx0, o_a, o_b, 0),
+                        ggml_concat(ctx0, o_c, o_d, 0), 0);
+                cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+                cur = build_lora_mm(model.layers[il].wo, cur);
             }
-
-            ggml_tensor * q_a = slice0(Qcur, 0,                    half_rot);
-            ggml_tensor * q_b = slice0(Qcur, half_rot,             half_unrot);
-            ggml_tensor * q_c = slice0(Qcur, half_head,            half_rot);
-            ggml_tensor * q_d = slice0(Qcur, half_head + half_rot, half_unrot);
-
-            if (!k_scalar && model_other->layers[il_other_kv].attn_k_norm) {
-                ggml_tensor * w = model_other->layers[il_other_kv].attn_k_norm;
-                q_b = ggml_mul(ctx0, ggml_cont(ctx0, q_b), ggml_view_1d(ctx0, w, half_unrot, (size_t) half_rot * ggml_element_size(w)));
-                q_d = ggml_mul(ctx0, ggml_cont(ctx0, q_d), ggml_view_1d(ctx0, w, half_unrot, (size_t) (half_head + half_rot) * ggml_element_size(w)));
-            }
-
-            Qcur = ggml_concat(ctx0,
-                    ggml_concat(ctx0, q_a, q_c, 0),
-                    ggml_concat(ctx0, q_b, q_d, 0), 0);
-
-            cur = build_attn(inp_attn, nullptr, nullptr,
-                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
-
-            // un-permute attention output [O_B | O_D | O_A | O_C] -> [O_A | O_B | O_C | O_D] before wo
-            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
-            ggml_tensor * o_b = slice0(cur, 0,                         half_unrot);
-            ggml_tensor * o_d = slice0(cur, half_unrot,                half_unrot);
-            ggml_tensor * o_a = slice0(cur, 2 * half_unrot,            half_rot);
-            ggml_tensor * o_c = slice0(cur, 2 * half_unrot + half_rot, half_rot);
-            cur = ggml_concat(ctx0,
-                    ggml_concat(ctx0, o_a, o_b, 0),
-                    ggml_concat(ctx0, o_c, o_d, 0), 0);
-            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
-            cur = build_lora_mm(model.layers[il].wo, cur);
         } else {
             cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
                     Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);

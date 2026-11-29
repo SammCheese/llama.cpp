@@ -2188,39 +2188,44 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         if (hparams.n_embd_head_k_eq_v_rot > 0) {
-            bool ok = true;
-            const uint32_t n_rot_pairs = hparams.n_embd_head_k_eq_v_rot / 2;
-            for (uint32_t il = 0; il < hparams.n_layer_all && ok; ++il) {
-                if (hparams.is_swa(il) || !hparams.has_kv(il)) {
-                    continue;
-                }
-                const auto & layer = layers[il];
-                if (layer.wv != nullptr || layer.wqkv != nullptr || !layer.rope_freqs ||
-                        layer.rope_freqs->type != GGML_TYPE_F32 || !layer.rope_freqs->data) {
-                    ok = false;
-                    break;
-                }
-                const int64_t n_pairs = ggml_nelements(layer.rope_freqs);
-                if (n_pairs != (int64_t) hparams.n_embd_head_k(il) / 2 || n_rot_pairs >= (uint32_t) n_pairs) {
-                    ok = false;
-                    break;
-                }
-                std::vector<float> freqs(n_pairs);
-                ggml_backend_tensor_get(layer.rope_freqs, freqs.data(), 0, n_pairs * sizeof(float));
-                for (int64_t j = 0; j < n_pairs; ++j) {
-                    const bool is_unrot = freqs[j] >= 1e20f;
-                    if ((j < (int64_t) n_rot_pairs) == is_unrot) {
+            if (hparams.compact_kv_prepermuted) {
+                LLAMA_LOG_INFO("%s: verified pre-permuted compact K=V cache (rot=%u / head=%u)\n",
+                        __func__, hparams.n_embd_head_k_eq_v_rot, hparams.n_embd_head_k_full);
+            } else {
+                bool ok = true;
+                const uint32_t n_rot_pairs = hparams.n_embd_head_k_eq_v_rot / 2;
+                for (uint32_t il = 0; il < hparams.n_layer_all && ok; ++il) {
+                    if (hparams.is_swa(il) || !hparams.has_kv(il)) {
+                        continue;
+                    }
+                    const auto & layer = layers[il];
+                    if (layer.wv != nullptr || layer.wqkv != nullptr || !layer.rope_freqs ||
+                            layer.rope_freqs->type != GGML_TYPE_F32 || !layer.rope_freqs->data) {
                         ok = false;
                         break;
                     }
+                    const int64_t n_pairs = ggml_nelements(layer.rope_freqs);
+                    if (n_pairs != (int64_t) hparams.n_embd_head_k(il) / 2 || n_rot_pairs >= (uint32_t) n_pairs) {
+                        ok = false;
+                        break;
+                    }
+                    std::vector<float> freqs(n_pairs);
+                    ggml_backend_tensor_get(layer.rope_freqs, freqs.data(), 0, n_pairs * sizeof(float));
+                    for (int64_t j = 0; j < n_pairs; ++j) {
+                        const bool is_unrot = freqs[j] >= 1e20f;
+                        if ((j < (int64_t) n_rot_pairs) == is_unrot) {
+                            ok = false;
+                            break;
+                        }
+                    }
                 }
-            }
-            if (!ok) {
-                LLAMA_LOG_WARN("%s: rope_freqs layout does not match proportional-RoPE prefix; disabling compact K=V cache\n", __func__);
-                hparams.n_embd_head_k_eq_v_rot = 0;
-            } else {
-                LLAMA_LOG_INFO("%s: verified proportional-RoPE K=V compaction (rot=%u / head=%u)\n",
-                        __func__, hparams.n_embd_head_k_eq_v_rot, hparams.n_embd_head_k_full);
+                if (!ok) {
+                    LLAMA_LOG_WARN("%s: rope_freqs layout does not match proportional-RoPE prefix; disabling compact K=V cache\n", __func__);
+                    hparams.n_embd_head_k_eq_v_rot = 0;
+                } else {
+                    LLAMA_LOG_INFO("%s: verified proportional-RoPE K=V compaction (rot=%u / head=%u)\n",
+                            __func__, hparams.n_embd_head_k_eq_v_rot, hparams.n_embd_head_k_full);
+                }
             }
         }
     }
@@ -3006,6 +3011,14 @@ llama_rope_params llama_model::get_rope_params(const llama_cparams & cparams, in
     res.beta_fast   = cparams.yarn_beta_fast;
     res.beta_slow   = cparams.yarn_beta_slow;
     res.factors     = get_rope_factors(cparams, il);
+
+    // pre-permuted compact K=V global layers pack rotated dims in [0..n_rot-1]
+    if (hparams.compact_kv_prepermuted && !hparams.is_swa(il) && hparams.n_embd_head_k_eq_v_rot > 0) {
+        const uint32_t d_head = hparams.n_embd_head_k(il);
+        res.n_rot     = hparams.n_embd_head_k_eq_v_rot;
+        res.freq_base = powf(res.freq_base, (float) res.n_rot / (float) d_head);
+        res.factors   = nullptr;
+    }
 
     return res;
 }

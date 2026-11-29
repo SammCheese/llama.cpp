@@ -1730,16 +1730,18 @@ static bool bootstrap_sense_pairs(
 
         std::string user_req =
             "Output ONLY a valid JSON object (no markdown fences, no commentary, no moralizing, no disclaimer) with keys "
-            "\"probe_words\", \"positive\", and \"negative\" for the physical/sensory concept/event '" + sense_name + "': " +
+            "\"probe_words\", \"positive\", and \"negative\" for the physical/sensory concept'" + sense_name + "': " +
             ds.description + ".\n"
             "Strict rules:\n"
-            "- \"probe_words\": array of 8 single lowercase English words directly naming this sensation, concept, or event.\n"
+            "- \"probe_words\": array of 8 single lowercase English words directly naming this sensation or concept.\n"
             "- \"positive\": array of " + std::to_string(ask_n) +
-            " plain, literal, direct 1-sentence first-person descriptions (8 to 20 words each) of feeling and experiencing this right now. "
-            "Use concrete physical or sensory nouns and direct verbs. Vary sentence openings and do not repeat 'I feel'. "
-            "CRITICAL: NO similes ('like a', 'as if', 'as though'), NO metaphors, NO euphemisms, NO poetic or flowery words (no symphony, tapestry, velvet, waves of, whispers, dance, ethereal, halo, etc.).\n"
+            " vivid, visceral, 1-sentence first-person descriptions of directly experiencing this sensation or feeling right now. "
+            "Use concrete nouns and direct verbs. Vary sentence openings and do not repeat 'I feel'. "
+            "CRITICAL: NO similes ('like a', 'as if', 'as though'), NO metaphors, NO euphemisms.\n"
             "  Bad: \"A velvet symphony of warmth dances across my arm like golden sunlight.\"\n"
-            "  Good: \"A warm palm presses flat against my left forearm and heats the skin.\"\n"
+            "  Bad: \"A gentle cascade of heat flows over my skin, like a warm embrace from the sun.\"\n"
+            "  Good: \"A sudden, comforting warmth presses gently against my arm, radiating steady heat.\"\n"
+            "  Good: \"A sudden, sharp static shock snaps right against my skin, making me flinch instantly!\"\n"
             "- \"negative\": array of " + std::to_string(ask_n) +
             " ordinary, mundane, concrete 1-sentence first-person descriptions of calm everyday moments (reading notes, sitting at a desk, checking a clock). "
             "CRITICAL: NEVER use negation words (no, not, without, zero, nothing, never, absent, free of) and NEVER mention the target sensation or its opposite in \"negative\".\n";

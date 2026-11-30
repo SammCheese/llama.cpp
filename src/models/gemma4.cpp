@@ -2,6 +2,9 @@
 #include "llama-impl.h"
 #include "llama-kv-cache-iswa.h"
 
+#include <cmath>
+#include <cstring>
+
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
@@ -209,6 +212,155 @@ public:
     );
 };
 
+class llm_graph_input_parallel_branch : public llm_graph_input_i {
+    int64_t  n_embd;
+    int32_t  il_start;
+    int32_t  il_end;
+    int32_t  n_branches;
+    int32_t  n_repeats;
+    uint32_t base_seed;
+    float    noise_scale;
+    bool     noise_dynamic;
+    const std::vector<std::vector<float>> * branch_cvecs;
+    uint64_t step = 0;
+    std::vector<float> seed_buf;
+    bool     seed_computed = false;
+
+    static uint64_t splitmix64(uint64_t & x) {
+        uint64_t z = (x += 0x9e3779b97f4a7c15ull);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return z ^ (z >> 31);
+    }
+
+    static double u01(uint64_t & state) {
+        // uniform in (0, 1]
+        return ((splitmix64(state) >> 11) + 1.0) * (1.0 / 9007199254740992.0);
+    }
+
+    bool branch_has_cvec(int32_t b) const {
+        return branch_cvecs != nullptr && (size_t) b < branch_cvecs->size() && !(*branch_cvecs)[b].empty();
+    }
+
+public:
+    ggml_tensor * seed_dirs = nullptr; // [n_embd, 1, n_branches, n_repeats]
+    ggml_tensor * cvec_dirs = nullptr; // [n_embd, 1, n_branches, n_par_layers] (optional)
+
+    llm_graph_input_parallel_branch(
+            int64_t n_embd, int32_t il_start, int32_t il_end,
+            int32_t n_branches, int32_t n_repeats, uint32_t base_seed,
+            float noise_scale, bool noise_dynamic,
+            const std::vector<std::vector<float>> * branch_cvecs)
+            : n_embd(n_embd), il_start(il_start), il_end(il_end),
+              n_branches(n_branches), n_repeats(n_repeats), base_seed(base_seed),
+              noise_scale(noise_scale), noise_dynamic(noise_dynamic),
+              branch_cvecs(branch_cvecs) {}
+
+    void set_input(const llama_ubatch *) override {
+        if (seed_dirs != nullptr) {
+            if (noise_dynamic || !seed_computed) {
+                seed_buf.assign((size_t) n_embd * n_branches * n_repeats, 0.0f);
+                const uint64_t cur_step = noise_dynamic ? step++ : 0ull;
+
+                for (int32_t r = 0; r < n_repeats; ++r) {
+                    std::vector<std::vector<double>> basis;
+                    basis.reserve((size_t) n_branches);
+
+                    // branch 0 is the unperturbed anchor; generate orthogonal unit directions for seeded branches 1..B-1
+                    for (int32_t b = 1; b < n_branches; ++b) {
+                        if (branch_has_cvec(b) || noise_scale <= 0.0f) {
+                            continue;
+                        }
+                        uint64_t st = ((uint64_t) base_seed << 32) ^
+                                      ((uint64_t) b * 0x9e3779b97f4a7c15ull) ^
+                                      ((uint64_t) r * 0xbf58476d1ce4e5b9ull) ^
+                                      (cur_step * 0x94d049bb133111ebull);
+                        std::vector<double> v((size_t) n_embd);
+                        for (int64_t i = 0; i < n_embd; i += 2) {
+                            const double r0 = std::sqrt(-2.0 * std::log(u01(st)));
+                            const double th = 6.28318530717958647692 * u01(st);
+                            v[(size_t) i] = r0 * std::cos(th);
+                            if (i + 1 < n_embd) {
+                                v[(size_t) i + 1] = r0 * std::sin(th);
+                            }
+                        }
+                        for (const auto & u : basis) {
+                            double dot = 0.0;
+                            for (int64_t i = 0; i < n_embd; ++i) {
+                                dot += v[(size_t) i] * u[(size_t) i];
+                            }
+                            for (int64_t i = 0; i < n_embd; ++i) {
+                                v[(size_t) i] -= dot * u[(size_t) i];
+                            }
+                        }
+                        double n2 = 0.0;
+                        for (int64_t i = 0; i < n_embd; ++i) {
+                            n2 += v[(size_t) i] * v[(size_t) i];
+                        }
+                        const double inv = n2 > 1e-12 ? 1.0 / std::sqrt(n2) : 0.0;
+                        float * dst = seed_buf.data() + ((size_t) r * n_branches + b) * (size_t) n_embd;
+                        for (int64_t i = 0; i < n_embd; ++i) {
+                            v[(size_t) i] *= inv;
+                            dst[i] = (float) (v[(size_t) i] * (double) noise_scale);
+                        }
+                        basis.push_back(std::move(v));
+                    }
+                }
+                seed_computed = true;
+            }
+            // always upload because ggml_gallocr may reuse input tensor memory after consumption
+            ggml_backend_tensor_set(seed_dirs, seed_buf.data(), 0, seed_buf.size() * sizeof(float));
+        }
+
+        if (cvec_dirs != nullptr) {
+            const int32_t n_par = il_end - il_start + 1;
+            std::vector<float> buf((size_t) n_embd * n_branches * n_par, 0.0f);
+            for (int32_t il = il_start; il <= il_end; ++il) {
+                if (il <= 0) {
+                    continue; // cvec data starts at layer 1
+                }
+                const size_t src_off = (size_t) (il - 1) * (size_t) n_embd;
+                const int32_t slot = il - il_start;
+                for (int32_t b = 0; b < n_branches; ++b) {
+                    if (!branch_has_cvec(b)) {
+                        continue;
+                    }
+                    const auto & cv = (*branch_cvecs)[b];
+                    if (src_off + (size_t) n_embd <= cv.size()) {
+                        float * dst = buf.data() + ((size_t) slot * n_branches + b) * (size_t) n_embd;
+                        std::memcpy(dst, cv.data() + src_off, (size_t) n_embd * sizeof(float));
+                    }
+                }
+            }
+            ggml_backend_tensor_set(cvec_dirs, buf.data(), 0, buf.size() * sizeof(float));
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        const auto & cp = params.cparams;
+        const int32_t clamped_end = std::min<int32_t>(cp.parallel_layer_end, (int32_t) params.model->hparams.n_layer() - 1);
+        if (cp.parallel_layer_start != il_start ||
+            clamped_end             != il_end ||
+            cp.parallel_n_branches  != n_branches ||
+            cp.parallel_n_repeats   != n_repeats ||
+            cp.parallel_seed        != base_seed ||
+            cp.parallel_noise_scale != noise_scale ||
+            cp.parallel_noise_dynamic != noise_dynamic) {
+            return false;
+        }
+        bool any_cv = false;
+        if (params.parallel_branch_cvecs != nullptr) {
+            for (int32_t b = 0; b < n_branches && (size_t) b < params.parallel_branch_cvecs->size(); ++b) {
+                if (!(*params.parallel_branch_cvecs)[b].empty()) {
+                    any_cv = true;
+                    break;
+                }
+            }
+        }
+        return any_cv == (cvec_dirs != nullptr);
+    }
+};
+
 llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         llm_graph_context(params),
         n_embd_per_layer(model.hparams.n_embd_per_layer) {
@@ -263,53 +415,57 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_prune_keep = nullptr;
     ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
-        if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
-            ggml_tensor * full     = inp_attn->self_attn_mask.raw;
-            ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
+    const int32_t par_start = cparams.parallel_layer_start;
+    const int32_t par_end   = par_start >= 0 ? std::min<int32_t>(cparams.parallel_layer_end, n_layer - 1) : -1;
+    const int32_t par_B     = cparams.parallel_n_branches;
+    const int32_t par_R     = std::max<int32_t>(1, cparams.parallel_n_repeats);
 
-            const int64_t n_slices = full->ne[3], n_slice_tokens = full->ne[1];
-            const int64_t n_slice_outputs = llm_graph_input_gemma4_prune::max_outputs_per_slice(ubatch, n_slices, n_slice_tokens);
+    const bool use_parallel =
+        par_start >= 0 && par_end >= par_start && par_start < n_layer &&
+        par_B >= 2 && par_B <= 8 &&
+        !prune_shared &&
+        n_tokens >= 1 && n_tokens * par_B <= 8 &&
+        ubatch.n_seqs_unq == 1 &&
+        inp_attn->self_attn_mask.raw->ne[3] == 1 &&
+        inp_attn->self_attn_mask_swa.raw->ne[3] == 1;
 
-            n_rows = n_slices * n_slice_outputs;
-
-            auto prune_input = std::make_unique<llm_graph_input_gemma4_prune>(n_slices, n_slice_tokens, n_slice_outputs);
-            prune_input->full_mask = full;
-            prune_input->full_mask_swa = full_swa;
-            prune_input->out_mask = ggml_new_tensor_4d(ctx0, full->type, full->ne[0], n_slice_outputs, 1, n_slices);
-            prune_input->out_mask_swa = ggml_new_tensor_4d(ctx0, full_swa->type, full_swa->ne[0], n_slice_outputs, 1, n_slices);
-            prune_input->inp_prune_ids  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
-            prune_input->inp_prune_keep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_outputs);
-
-            ggml_set_input(prune_input->out_mask);
-            ggml_set_input(prune_input->out_mask_swa);
-            ggml_set_input(prune_input->inp_prune_ids);
-            ggml_set_input(prune_input->inp_prune_keep);
-
-            inp_prune_ids  = prune_input->inp_prune_ids;
-            inp_prune_keep = prune_input->inp_prune_keep;
-
-            inpL = ggml_get_rows(ctx0, inpL, inp_prune_ids);
-            inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_pos, 1, n_tokens), inp_prune_ids), n_rows);
-
-            inp_attn_prune.self_attn_mask.raw = prune_input->out_mask;
-            inp_attn_prune.self_attn_mask_swa.raw = prune_input->out_mask_swa;
-            inp_attn = &inp_attn_prune;
-
-            res->add_input(std::move(prune_input));
-        }
-
+    auto run_layer = [&](
+            int il,
+            ggml_tensor * inpL_in,
+            ggml_tensor * inp_pos_cur,
+            ggml_tensor * inp_pos_kv,
+            llm_graph_input_attn_kv_iswa * attn_cur,
+            int64_t n_rows_cur,
+            bool record_layer_inp,
+            ggml_tensor * branch_cvec_il) -> ggml_tensor * {
         const int64_t n_embd_head = hparams.n_embd_head_k(il);
         GGML_ASSERT(n_embd_head == hparams.n_embd_head_v(il));
 
         const int64_t n_head    = hparams.n_head(il);
         const int64_t n_head_kv = hparams.n_head_kv(il);
 
-        res->t_layer_inp[il] = inpL;
+        if (record_layer_inp) {
+            res->t_layer_inp[il] = (n_rows_cur == n_tokens)
+                ? inpL_in
+                : ggml_view_2d(ctx0, inpL_in, n_embd, n_tokens, inpL_in->nb[1], 0);
+        }
+
+        if (branch_cvec_il != nullptr) {
+            ggml_tensor * h3 = ggml_reshape_3d(ctx0, inpL_in, n_embd, n_tokens, par_B);
+            ggml_tensor * h_norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h3)));
+            ggml_tensor * steered = ggml_add(ctx0, h3, branch_cvec_il);
+            h3 = ggml_mul(ctx0, ggml_l2_norm(ctx0, steered, 1e-6f), h_norm);
+            inpL_in = ggml_reshape_2d(ctx0, h3, n_embd, n_rows_cur);
+        }
 
         // norm
-        cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_norm(inpL_in, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
+
+        // branch 0 slice used for KV cache writes when running parallel branches
+        ggml_tensor * cur_kv = (n_rows_cur == n_tokens)
+            ? cur
+            : ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);
 
         // Q projection (shared for both non-KV and KV layers)
         // this is to mirror Gemma4Attention in pytorch code
@@ -319,7 +475,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             qkv_fused = build_lora_mm(model.layers[il].wqkv, cur);
             cb(qkv_fused, "wqkv", il);
             const int64_t q_dim = n_embd_head * n_head;
-            Qcur = ggml_view_2d(ctx0, qkv_fused, q_dim, n_rows, qkv_fused->nb[1], 0);
+            Qcur = ggml_view_2d(ctx0, qkv_fused, q_dim, n_rows_cur, qkv_fused->nb[1], 0);
             if (!ggml_is_contiguous(Qcur)) {
                 Qcur = ggml_cont(ctx0, Qcur);
             }
@@ -329,22 +485,22 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         {
             cb(Qcur, "Qcur", il);
 
-            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows);
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows_cur);
 
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
 
-            Qcur = build_rope(Qcur, inp_pos, il);
+            Qcur = build_rope(Qcur, inp_pos_cur, il);
             cb(Qcur, "Qcur_pos", il);
         }
 
         // self-attention
         const int   il_kv      = (int) hparams.kv_source(il);
-        const bool  is_compact = !hparams.is_swa(il) && inp_attn->mctx->get_base()->is_compact_k_eq_v();
+        const bool  is_compact = !hparams.is_swa(il) && attn_cur->mctx->get_base()->is_compact_k_eq_v();
         const bool  k_scalar   = is_compact && model.layers[il_kv].attn_k_norm_is_scalar;
 
         if (is_compact) {
-            const int64_t n_rot      = inp_attn->mctx->get_base()->get_n_rot_k_eq_v();
+            const int64_t n_rot      = attn_cur->mctx->get_base()->get_n_rot_k_eq_v();
             const float   kq_scale   = k_scalar ? hparams.f_attention_scale * model.layers[il_kv].attn_k_norm_scalar : hparams.f_attention_scale;
 
             auto slice0 = [&](ggml_tensor * x, int64_t off, int64_t len) -> ggml_tensor * {
@@ -363,7 +519,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
                 ggml_tensor * KVcur = nullptr;
                 if (hparams.has_kv(il)) {
-                    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
+                    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur_kv);
                     cb(Kcur, "Kcur", il);
                     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
 
@@ -371,14 +527,14 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                     cb(Vcur, "Vcur_normed", il);
 
                     ggml_tensor * K_for_rope = k_scalar ? Vcur : ggml_mul(ctx0, Vcur, model.layers[il].attn_k_norm);
-                    ggml_tensor * K_pos = build_rope(K_for_rope, inp_pos, il);
+                    ggml_tensor * K_pos = build_rope(K_for_rope, inp_pos_kv, il);
                     cb(K_pos, "Kcur_pos", il);
 
                     // K_pos is already [K_rot(128) | V_unrot(384)]; append V_rot(128) for 640 values per KV head
                     KVcur = ggml_concat(ctx0, K_pos, slice0(Vcur, 0, n_rot), 0);
                 }
 
-                cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
+                cur = build_attn(attn_cur, model.layers[il].wo, nullptr,
                         Qcur, KVcur, nullptr, nullptr, nullptr, nullptr, kq_scale, il);
             } else {
                 const int64_t half_head  = n_embd_head / 2;
@@ -403,7 +559,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
                 ggml_tensor * KVcur = nullptr;
                 if (hparams.has_kv(il)) {
-                    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
+                    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur_kv);
                     cb(Kcur, "Kcur", il);
                     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
 
@@ -411,7 +567,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                     cb(Vcur, "Vcur_normed", il);
 
                     ggml_tensor * K_for_rope = k_scalar ? Vcur : ggml_mul(ctx0, Vcur, model.layers[il].attn_k_norm);
-                    ggml_tensor * K_pos = build_rope(K_for_rope, inp_pos, il);
+                    ggml_tensor * K_pos = build_rope(K_for_rope, inp_pos_kv, il);
                     cb(K_pos, "Kcur_pos", il);
 
                     // pack [K_rot(128) | V_unrot(384) | V_rot(128)] = 640 values per KV head
@@ -421,11 +577,11 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                     KVcur = ggml_concat(ctx0, ggml_concat(ctx0, k_rot, v_unrot, 0), v_rot, 0);
                 }
 
-                cur = build_attn(inp_attn, nullptr, nullptr,
+                cur = build_attn(attn_cur, nullptr, nullptr,
                         Qcur, KVcur, nullptr, nullptr, nullptr, nullptr, kq_scale, il);
 
                 // un-permute attention output [O_B | O_D | O_A | O_C] -> [O_A | O_B | O_C | O_D] before wo
-                cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_rows);
+                cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_rows_cur);
                 ggml_tensor * o_b = slice0(cur, 0,                         half_unrot);
                 ggml_tensor * o_d = slice0(cur, half_unrot,                half_unrot);
                 ggml_tensor * o_a = slice0(cur, 2 * half_unrot,            half_rot);
@@ -433,7 +589,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                 cur = ggml_concat(ctx0,
                         ggml_concat(ctx0, o_a, o_b, 0),
                         ggml_concat(ctx0, o_c, o_d, 0), 0);
-                cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_rows);
+                cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_rows_cur);
                 cur = build_lora_mm(model.layers[il].wo, cur);
             }
         } else if (hparams.has_kv(il)) {
@@ -453,9 +609,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                     Vcur = ggml_cont(ctx0, Vcur);
                 }
             } else {
-                Kcur = build_lora_mm(model.layers[il].wk, cur);
+                Kcur = build_lora_mm(model.layers[il].wk, cur_kv);
                 Vcur = model.layers[il].wv
-                       ? build_lora_mm(model.layers[il].wv, cur)
+                       ? build_lora_mm(model.layers[il].wv, cur_kv)
                        : Kcur; // if v_proj is not present, use Kcur as Vcur
             }
             cb(Kcur, "Kcur", il);
@@ -470,31 +626,31 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             cb(Kcur, "Kcur_normed", il);
             cb(Vcur, "Vcur_normed", il);
 
-            Kcur = build_rope(Kcur, inp_pos, il);
+            Kcur = build_rope(Kcur, inp_pos_kv, il);
 
             cb(Kcur, "Kcur_pos", il);
 
-            cur = build_attn(inp_attn, model.layers[il].wo,
+            cur = build_attn(attn_cur, model.layers[il].wo,
                     nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                     hparams.f_attention_scale, il);
         } else {
             // reuse KV cache of earlier layers
-            cur = build_attn(inp_attn,
+            cur = build_attn(attn_cur,
                     model.layers[il].wo, nullptr,
                     Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
         }
 
         // keep all rows when extracting unmasked nextn embeddings (MTP target needs the hidden state for every token)
-        if (!prune_shared && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
-            cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
-            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+        if (!prune_shared && n_rows_cur == n_tokens && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            cur     = ggml_get_rows(ctx0,     cur, inp_out_ids);
+            inpL_in = ggml_get_rows(ctx0, inpL_in, inp_out_ids);
         }
         cur = build_norm(cur,
                 model.layers[il].attn_post_norm, nullptr,
                 LLM_NORM_RMS, il);
         cb(cur, "attn_post_norm", il);
 
-        ggml_tensor * attn_out = ggml_add(ctx0, cur, inpL);
+        ggml_tensor * attn_out = ggml_add(ctx0, cur, inpL_in);
         cb(attn_out, "attn_out", il);
 
         // feed-forward network
@@ -585,19 +741,21 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             ggml_tensor * pe_in = cur;
             cb(cur, "pe_in", il);
 
-            cur = build_lora_mm(model.layers[il].per_layer_inp_gate, cur); // [n_embd_per_layer, n_rows]
+            cur = build_lora_mm(model.layers[il].per_layer_inp_gate, cur); // [n_embd_per_layer, n_rows_cur]
             cur = ggml_gelu(ctx0, cur);
 
             ggml_tensor * inp_this_layer = gemma4_view_2d_slice(ctx0, inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
             if (prune_shared && !hparams.has_kv(il)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_prune_ids);
-            } else if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            } else if (n_rows_cur == n_tokens && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
+            } else if (n_rows_cur != n_tokens) {
+                inp_this_layer = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, inp_this_layer, inp_this_layer->ne[0], n_tokens, par_B, 1), inp_this_layer->ne[0], n_rows_cur);
             }
 
             cur = ggml_mul(ctx0, cur, inp_this_layer);
-            cur = build_lora_mm(model.layers[il].per_layer_proj, cur); // [n_embd, n_rows]
+            cur = build_lora_mm(model.layers[il].per_layer_proj, cur); // [n_embd, n_rows_cur]
             cur = build_norm(cur, model.layers[il].per_layer_post_norm, nullptr, LLM_NORM_RMS, il);
             cb(cur, "per_layer_embd_out", il);
 
@@ -614,8 +772,150 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
-        // input for next layer
-        inpL = cur;
+        return cur;
+    };
+
+    if (!use_parallel) {
+        for (int il = 0; il < n_layer; ++il) {
+            if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
+                ggml_tensor * full     = inp_attn->self_attn_mask.raw;
+                ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
+
+                const int64_t n_slices = full->ne[3], n_slice_tokens = full->ne[1];
+                const int64_t n_slice_outputs = llm_graph_input_gemma4_prune::max_outputs_per_slice(ubatch, n_slices, n_slice_tokens);
+
+                n_rows = n_slices * n_slice_outputs;
+
+                auto prune_input = std::make_unique<llm_graph_input_gemma4_prune>(n_slices, n_slice_tokens, n_slice_outputs);
+                prune_input->full_mask = full;
+                prune_input->full_mask_swa = full_swa;
+                prune_input->out_mask = ggml_new_tensor_4d(ctx0, full->type, full->ne[0], n_slice_outputs, 1, n_slices);
+                prune_input->out_mask_swa = ggml_new_tensor_4d(ctx0, full_swa->type, full_swa->ne[0], n_slice_outputs, 1, n_slices);
+                prune_input->inp_prune_ids  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
+                prune_input->inp_prune_keep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_outputs);
+
+                ggml_set_input(prune_input->out_mask);
+                ggml_set_input(prune_input->out_mask_swa);
+                ggml_set_input(prune_input->inp_prune_ids);
+                ggml_set_input(prune_input->inp_prune_keep);
+
+                inp_prune_ids  = prune_input->inp_prune_ids;
+                inp_prune_keep = prune_input->inp_prune_keep;
+
+                inpL = ggml_get_rows(ctx0, inpL, inp_prune_ids);
+                inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_pos, 1, n_tokens), inp_prune_ids), n_rows);
+
+                inp_attn_prune.self_attn_mask.raw = prune_input->out_mask;
+                inp_attn_prune.self_attn_mask_swa.raw = prune_input->out_mask_swa;
+                inp_attn = &inp_attn_prune;
+
+                res->add_input(std::move(prune_input));
+            }
+
+            inpL = run_layer(il, inpL, inp_pos, inp_pos, inp_attn, n_rows, true, nullptr);
+        }
+    } else {
+        for (int il = 0; il < par_start; ++il) {
+            inpL = run_layer(il, inpL, inp_pos, inp_pos, inp_attn, n_tokens, true, nullptr);
+        }
+
+        // prepare parallel branch inputs (orthogonal seeded directions and optional per-branch cvecs)
+        bool any_branch_cvec = false;
+        if (parallel_branch_cvecs != nullptr) {
+            for (int32_t b = 0; b < par_B && (size_t) b < parallel_branch_cvecs->size(); ++b) {
+                if (!(*parallel_branch_cvecs)[b].empty()) {
+                    any_branch_cvec = true;
+                    break;
+                }
+            }
+        }
+
+        auto par_input = std::make_unique<llm_graph_input_parallel_branch>(
+                n_embd, par_start, par_end, par_B, par_R,
+                cparams.parallel_seed, cparams.parallel_noise_scale, cparams.parallel_noise_dynamic,
+                parallel_branch_cvecs);
+        par_input->seed_dirs = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_embd, 1, par_B, par_R);
+        ggml_set_input(par_input->seed_dirs);
+        ggml_set_name(par_input->seed_dirs, "inp_parallel_seed_dirs");
+
+        if (any_branch_cvec) {
+            par_input->cvec_dirs = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_embd, 1, par_B, par_end - par_start + 1);
+            ggml_set_input(par_input->cvec_dirs);
+            ggml_set_name(par_input->cvec_dirs, "inp_parallel_cvec_dirs");
+        }
+
+        ggml_tensor * seed_dirs_t = par_input->seed_dirs;
+        ggml_tensor * cvec_dirs_t = par_input->cvec_dirs;
+        res->add_input(std::move(par_input));
+
+        const int64_t n_rows_br = n_tokens * par_B;
+        ggml_tensor * inp_pos_br = ggml_reshape_1d(ctx0, ggml_repeat_4d(ctx0, inp_pos, n_tokens, par_B, 1, 1), n_rows_br);
+
+        auto inp_attn_br = *inp_attn;
+        {
+            ggml_tensor * m_full = inp_attn->self_attn_mask.raw;
+            ggml_tensor * m_swa  = inp_attn->self_attn_mask_swa.raw;
+            inp_attn_br.self_attn_mask.raw     = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, m_full, m_full->ne[0], m_full->ne[1], par_B, 1), m_full->ne[0], m_full->ne[1] * par_B, 1, 1);
+            inp_attn_br.self_attn_mask_swa.raw = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, m_swa,  m_swa->ne[0],  m_swa->ne[1],  par_B, 1), m_swa->ne[0],  m_swa->ne[1]  * par_B, 1, 1);
+        }
+
+        const float w0 = cparams.parallel_anchor_weight;
+        const float wb = (1.0f - w0) / (float) (par_B - 1);
+
+        for (int32_t r = 0; r < par_R; ++r) {
+            ggml_tensor * h_before = inpL;
+
+            // fork into par_B streams and apply norm-preserving relative seeded perturbations at block entry
+            ggml_tensor * h3 = ggml_repeat_4d(ctx0, inpL, n_embd, n_tokens, par_B, 1);
+            ggml_tensor * seed_r = ggml_view_3d(ctx0, seed_dirs_t, n_embd, 1, par_B,
+                    seed_dirs_t->nb[1], seed_dirs_t->nb[2], (size_t) r * seed_dirs_t->nb[3]);
+            if (n_tokens > 1) {
+                seed_r = ggml_repeat_4d(ctx0, seed_r, n_embd, n_tokens, par_B, 1);
+            }
+            ggml_tensor * h_norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h3)));
+            ggml_tensor * h_pert = ggml_add(ctx0, h3, ggml_mul(ctx0, seed_r, h_norm));
+            h3 = ggml_mul(ctx0, ggml_l2_norm(ctx0, h_pert, 1e-6f), h_norm);
+
+            ggml_tensor * br = ggml_reshape_2d(ctx0, h3, n_embd, n_rows_br);
+
+            for (int il = par_start; il <= par_end; ++il) {
+                ggml_tensor * cvec_il = nullptr;
+                if (cvec_dirs_t != nullptr) {
+                    const int32_t slot = il - par_start;
+                    cvec_il = ggml_view_3d(ctx0, cvec_dirs_t, n_embd, 1, par_B,
+                            cvec_dirs_t->nb[1], cvec_dirs_t->nb[2], (size_t) slot * cvec_dirs_t->nb[3]);
+                }
+                br = run_layer(il, br, inp_pos_br, inp_pos, &inp_attn_br, n_rows_br, r == 0, cvec_il);
+            }
+
+            // merge all par_B streams back to [n_embd, n_tokens], preserving anchor norm ||b0||
+            ggml_tensor * b0 = ggml_view_2d(ctx0, br, n_embd, n_tokens, br->nb[1], 0);
+            ggml_tensor * h_mix = ggml_scale(ctx0, b0, w0);
+            for (int32_t b = 1; b < par_B; ++b) {
+                ggml_tensor * bi = ggml_view_2d(ctx0, br, n_embd, n_tokens, br->nb[1], (size_t) b * (size_t) n_tokens * br->nb[1]);
+                h_mix = ggml_add(ctx0, h_mix, ggml_scale(ctx0, bi, wb));
+            }
+            ggml_tensor * target_norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, b0)));
+            ggml_tensor * h_merged = ggml_mul(ctx0, ggml_l2_norm(ctx0, h_mix, 1e-6f), target_norm);
+
+            if (r + 1 < par_R) {
+                // damp repeat jump and restore entry norm ||h_before|| before re-entering par_start
+                const float alpha = cparams.parallel_repeat_alpha;
+                ggml_tensor * prev_norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h_before)));
+                ggml_tensor * h_blend = ggml_add(ctx0, ggml_scale(ctx0, h_before, 1.0f - alpha), ggml_scale(ctx0, h_merged, alpha));
+                inpL = ggml_mul(ctx0, ggml_l2_norm(ctx0, h_blend, 1e-6f), prev_norm);
+            } else {
+                inpL = h_merged;
+            }
+        }
+
+        if (par_end == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+        }
+
+        for (int il = par_end + 1; il < n_layer; ++il) {
+            inpL = run_layer(il, inpL, inp_pos, inp_pos, inp_attn, n_tokens, true, nullptr);
+        }
     }
     cur = inpL;
     if (prune_shared) {

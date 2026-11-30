@@ -152,6 +152,12 @@ struct llama_context {
 
     bool set_adapter_cvec_mode(llama_cvec_mode mode);
 
+    bool set_parallel_branch_cvec(
+                int32_t   branch_idx,
+            const float * data,
+                 size_t   len,
+                int32_t   n_embd);
+
     void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
 
     // process a single ubatch with a specific graph type
@@ -344,6 +350,7 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+    std::vector<std::vector<float>> parallel_branch_cvecs;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 

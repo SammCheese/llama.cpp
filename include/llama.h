@@ -411,6 +411,15 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
+        int32_t  parallel_layer_start;   // inclusive start layer for parallel multi-branch execution (-1 = disabled)
+        int32_t  parallel_layer_end;     // inclusive end layer for parallel multi-branch execution (-1 = disabled)
+        int32_t  parallel_n_branches;    // number of parallel streams (branch 0 = anchor, 1..N-1 = explorers)
+        int32_t  parallel_n_repeats;     // number of times to repeat the parallel fork-merge block
+        uint32_t parallel_seed;          // base RNG seed for branches without an assigned cvec
+        float    parallel_noise_scale;   // relative hypersphere perturbation scale for seeded branches
+        float    parallel_anchor_weight; // weight of branch 0 (anchor) in the norm-preserving merge
+        float    parallel_repeat_alpha;  // residual blend factor between repeats when parallel_n_repeats > 1
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
@@ -428,6 +437,7 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool parallel_noise_dynamic; // re-seed orthogonal branch perturbations every token step (false = fixed subspace per branch)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -785,6 +795,15 @@ extern "C" {
     LLAMA_API int32_t llama_set_adapter_cvec_mode(
             struct llama_context * ctx,
               enum llama_cvec_mode mode);
+
+    // Assign an optional control vector to a specific parallel branch (0..parallel_n_branches-1).
+    // Pass data == NULL to clear the branch cvec and fall back to seeded orthogonal perturbation.
+    LLAMA_API int32_t llama_set_parallel_branch_cvec(
+            struct llama_context * ctx,
+                         int32_t   branch_idx,
+                     const float * data,
+                          size_t   len,
+                         int32_t   n_embd);
 
     //
     // Memory

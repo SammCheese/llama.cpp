@@ -58,6 +58,16 @@ struct llama_cparams {
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
 
+    int32_t  parallel_layer_start;
+    int32_t  parallel_layer_end;
+    int32_t  parallel_n_branches;
+    int32_t  parallel_n_repeats;
+    uint32_t parallel_seed;
+    float    parallel_noise_scale;
+    float    parallel_anchor_weight;
+    float    parallel_repeat_alpha;
+    bool     parallel_noise_dynamic;
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()

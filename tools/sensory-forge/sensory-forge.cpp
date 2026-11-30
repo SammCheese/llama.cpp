@@ -316,7 +316,7 @@ static sense_dataset parse_sense_json(const json & j) {
         ds.scale_mode = j["scale_mode"].get<std::string>();
     }
     if (ds.system_hint.empty() && !ds.description.empty()) {
-        ds.system_hint = "You just felt " + ds.description + ". React naturally in 1-2 short sentences.";
+        ds.system_hint = "You suddenly experience " + ds.description + ". React abruptly and naturally in 1 short sentence.";
     }
     return ds;
 }
@@ -1664,7 +1664,7 @@ static bool has_negation_or_leak(
 static bool has_purple_prose_or_metaphor(const std::string & sentence) {
     int word_count = 0;
     const std::string lower = normalize_ascii_words(sentence, &word_count);
-    if (word_count < 4 || word_count > 26) {
+    if (word_count < 3 || word_count > 26) {
         return true;
     }
 
@@ -1704,7 +1704,7 @@ static bool has_purple_prose_or_metaphor(const std::string & sentence) {
     return false;
 }
 
-// Self-bootstrap plain literal positive sensory cues + clean zero-negation negatives + probe_words
+// Self-bootstrap domain-matched positive cues + clean zero-negation negatives + probe_words
 static bool bootstrap_sense_pairs(
     llama_context * ctx,
     const llama_vocab * vocab,
@@ -1712,11 +1712,12 @@ static bool bootstrap_sense_pairs(
     const std::string & sense_name,
     sense_dataset & ds,
     int target_pairs,
+    const std::string & style,
     bool filter_purple_prose,
     const fs::path & save_path,
     uint32_t seed_offset = 0) {
-    printf("[*] Self-bootstrapping %d contrastive pairs for '%s' (%s)...\n",
-           target_pairs, sense_name.c_str(), ds.description.c_str());
+    printf("[*] Self-bootstrapping %d contrastive pairs for '%s' (style=%s: %s)...\n",
+           target_pairs, sense_name.c_str(), style.c_str(), ds.description.c_str());
 
     std::vector<std::string> clean_pos;
     std::vector<std::string> clean_neg;
@@ -1728,23 +1729,29 @@ static bool bootstrap_sense_pairs(
         const int need = target_pairs - (int) clean_pos.size();
         const int ask_n = std::min(target_pairs, need + (attempt > 0 ? 4 : 0));
 
+        const std::string pos_rule = (style == "description")
+            ? ("- \"positive\": array of " + std::to_string(ask_n) +
+               " plain, direct 1-sentence first-person descriptions (6 to 20 words each) of experiencing '" + sense_name + "' right now. "
+               "Match the exact domain of the description: for cognitive/mental states (doubt, confusion, realization, curiosity), write direct thoughts or mental urges - NEVER invent body symptoms (stomach, heart, sweat, trembling, throat) unless explicitly asked for. "
+               "For physical/sensory events, write concrete physical details. Vary sentence openings and avoid repeating 'I feel'.\n")
+            : ("- \"positive\": array of " + std::to_string(ask_n) +
+               " short, abrupt, genuine 1-sentence first-person mid-thought reactions or realizations (6 to 20 words each) as if '" + sense_name + "' just hit you right now mid-sentence. "
+               "Match the exact domain of the description:\n"
+               "  * If cognitive/mental/emotional (e.g. uncertainty, realization, suspicion): write direct mid-thought interruptions, doubts, or urges to double-check (Example: \"Wait, hold on - I am not sure that figure is right, let me check it again.\"). NEVER invent bodily/panic symptoms like churning stomach, cold sweat, pounding heart, or trembling hands unless explicitly described.\n"
+               "  * If physical/sensory (e.g. shock, burn, cold draft, sudden touch): write an immediate startled physical reaction (Example: \"Ow - something sharp just snapped right against my hand!\").\n"
+               "  Vary sentence openings across every item and avoid repeating 'I feel'.\n");
+
         std::string user_req =
-            "Output ONLY a valid JSON object (no markdown fences, no commentary, no moralizing, no disclaimer) with keys "
-            "\"probe_words\", \"positive\", and \"negative\" for the physical/sensory concept'" + sense_name + "': " +
+            "Output ONLY a valid JSON object (no markdown fences, no commentary) with keys "
+            "\"probe_words\", \"positive\", and \"negative\" for the concept '" + sense_name + "': " +
             ds.description + ".\n"
             "Strict rules:\n"
-            "- \"probe_words\": array of 8 single lowercase English words directly naming this sensation or concept.\n"
-            "- \"positive\": array of " + std::to_string(ask_n) +
-            " vivid, visceral, 1-sentence first-person descriptions of directly experiencing this sensation or feeling right now. "
-            "Use concrete nouns and direct verbs. Vary sentence openings and do not repeat 'I feel'. "
-            "CRITICAL: NO similes ('like a', 'as if', 'as though'), NO metaphors, NO euphemisms.\n"
-            "  Bad: \"A velvet symphony of warmth dances across my arm like golden sunlight.\"\n"
-            "  Bad: \"A gentle cascade of heat flows over my skin, like a warm embrace from the sun.\"\n"
-            "  Good: \"A sudden, comforting warmth presses gently against my arm, radiating steady heat.\"\n"
-            "  Good: \"A sudden, sharp static shock snaps right against my skin, making me flinch instantly!\"\n"
+            "- \"probe_words\": array of 8 single lowercase English words directly associated with this exact concept.\n" +
+            pos_rule +
+            "  CRITICAL for \"positive\": Plain, blunt, natural wording only. NO similes ('like a', 'as if', 'as though'), NO metaphors, NO euphemisms, NO poetic or flowery words (no symphony, tapestry, velvet, waves of, whispers, dance, ethereal, void, etc.).\n"
             "- \"negative\": array of " + std::to_string(ask_n) +
-            " ordinary, mundane, concrete 1-sentence first-person descriptions of calm everyday moments (reading notes, sitting at a desk, checking a clock). "
-            "CRITICAL: NEVER use negation words (no, not, without, zero, nothing, never, absent, free of) and NEVER mention the target sensation or its opposite in \"negative\".\n";
+            " ordinary, mundane, matter-of-fact 1-sentence first-person statements of calm everyday moments (reading notes, checking a schedule, sitting at a desk). "
+            "CRITICAL: NEVER use negation words (no, not, without, zero, nothing, never, absent, free of) and NEVER mention the target concept or its opposite in \"negative\".\n";
 
         if (attempt > 0) {
             user_req += "Note: Previous lines had metaphors, similes, or flowery phrasing. Write blunt, literal, everyday sentences only.\n";
@@ -2261,18 +2268,19 @@ static void print_usage(const char * prog) {
         "  --only <a,b,...>              Harvest only the specified comma-separated sense names\n"
         "  --new-sense \"name: desc\"      Self-bootstrap a new sense from a 1-line description (repeatable)\n"
         "  --auto-pairs <int>            Number of contrastive pairs to bootstrap per --new-sense (default: 20)\n"
+        "  --style <mode>                Bootstrapped positive style: reaction (default: abrupt mid-thought reaction) | description\n"
         "  --review-pairs                Pause after bootstrapping to inspect/edit the saved JSON before harvesting\n\n"
         "Harvesting, Calibration & Optimization:\n"
         "  --template <mode>             gemma4 (default) | gemma4_bare | raw\n"
-        "  --framing <mode>              state (default: RepE identical assistant tokens) | pair (pos vs neg text)\n"
+        "  --framing <mode>              pair (default: direct pos vs neg text) | state (RepE calm neutral continuation)\n"
         "  --pool-mode <mode>            content (default) | stem (used in --framing pair)\n"
-        "  --method <mode>               diff_mean (default) | lda | raw_mean\n"
+        "  --method <mode>               lda (default) | diff_mean | raw_mean\n"
         "  --scale-mode <mode>           residual (default) | natural | unit\n"
         "  --residual-frac <float>       Residual norm fraction per strength=1.0 (default: 0.01)\n"
         "  --cache-dir <dir>             Cache directory for thought/prose axes (default: <out-dir>/.forge_cache)\n"
         "  --no-cache                    Disable thought/prose axis caching\n"
         "  --no-thought-scrub            Disable <|channel>thought orthogonal scrubbing\n"
-        "  --no-prose-scrub              Disable purple-prose/metaphor orthogonal scrubbing\n"
+        "  --prose-scrub                 Enable purple-prose/metaphor orthogonal scrubbing (off by default)\n"
         "  --no-prose-filter             Disable purple-prose/simile filtering during --new-sense bootstrapping\n"
         "  --on-policy                   Generate on-policy model rollouts instead of static pairs\n"
         "  --on-policy-tokens <int>      Tokens per on-policy rollout (default: 24)\n"
@@ -2300,9 +2308,10 @@ int main(int argc, char ** argv) {
     std::string cache_dir;
     std::string push_url;
     std::string tmpl = "gemma4";
-    std::string framing = "state";
+    std::string framing = "pair";
     std::string pool_mode = "content";
-    std::string method = "diff_mean";
+    std::string method = "lda";
+    std::string bootstrap_style = "reaction";
     std::string scale_mode = "residual";
     std::string causal_mode_str = "norm_preserving";
     std::string decorrelate_mode; // empty -> auto (append if existing_dir & harvesting, else lowdin)
@@ -2320,7 +2329,7 @@ int main(int argc, char ** argv) {
     bool no_defaults = false;
     bool no_cache = false;
     bool no_thought_scrub = false;
-    bool no_prose_scrub = false;
+    bool prose_scrub = false;
     bool no_prose_filter = false;
     bool review_pairs = false;
     bool decorrelate = false;
@@ -2390,6 +2399,8 @@ int main(int argc, char ** argv) {
             new_sense_specs.push_back(need_val("--new-sense"));
         } else if (a == "--auto-pairs") {
             auto_pairs = std::max(4, std::stoi(need_val("--auto-pairs")));
+        } else if (a == "--style") {
+            bootstrap_style = need_val("--style");
         } else if (a == "--review-pairs") {
             review_pairs = true;
         } else if (a == "--combine") {
@@ -2410,8 +2421,10 @@ int main(int argc, char ** argv) {
             residual_frac = std::stod(need_val("--residual-frac"));
         } else if (a == "--no-thought-scrub") {
             no_thought_scrub = true;
+        } else if (a == "--prose-scrub") {
+            prose_scrub = true;
         } else if (a == "--no-prose-scrub") {
-            no_prose_scrub = true;
+            prose_scrub = false;
         } else if (a == "--no-prose-filter") {
             no_prose_filter = true;
         } else if (a == "--decorrelate-senses") {
@@ -2536,7 +2549,7 @@ int main(int argc, char ** argv) {
         std::string desc = trim_str(spec.substr(colon + 1));
         sense_dataset ds;
         ds.description = desc;
-        ds.system_hint = "You just felt " + desc + ". React naturally in 1-2 short sentences.";
+        ds.system_hint = "You suddenly experience " + desc + ". React abruptly and naturally in 1 short sentence.";
         concepts[name] = std::move(ds);
     }
 
@@ -2663,9 +2676,9 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // 1b. Purple-prose / metaphor style axis calibration (with disk caching in --cache-dir)
+    // 1b. Purple-prose / metaphor style axis calibration (opt-in via --prose-scrub)
     std::map<int, Vec> prose_axes;
-    if (!no_prose_scrub) {
+    if (prose_scrub) {
         const fs::path prose_cache = cdir / ("prose_axis_" + cache_key + ".gguf");
 
         bool loaded_cache = false;
@@ -2735,7 +2748,7 @@ int main(int argc, char ** argv) {
             bool skip_sense = false;
             uint32_t regen_offset = 0;
             while (true) {
-                if (!bootstrap_sense_pairs(ctx, vocab, tmpl, sense_name, ds, auto_pairs, !no_prose_filter, save_p, regen_offset)) {
+                if (!bootstrap_sense_pairs(ctx, vocab, tmpl, sense_name, ds, auto_pairs, bootstrap_style, !no_prose_filter, save_p, regen_offset)) {
                     need_on_policy = true;
                     break;
                 }

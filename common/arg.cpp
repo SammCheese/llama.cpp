@@ -3040,6 +3040,108 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--parallel-layers"}, "START-END",
+        "inclusive layer range to fork into parallel branches on decode (e.g. 8-12 or 8,12; disabled by default)",
+        [](common_params & params, const std::string & value) {
+            const size_t sep = value.find_first_of("-,:");
+            if (sep == std::string::npos) {
+                const int32_t l = std::stoi(value);
+                params.parallel_layer_start = l;
+                params.parallel_layer_end   = l;
+            } else {
+                params.parallel_layer_start = std::stoi(value.substr(0, sep));
+                params.parallel_layer_end   = std::stoi(value.substr(sep + 1));
+            }
+            if (params.parallel_layer_start < 0 || params.parallel_layer_end < params.parallel_layer_start) {
+                throw std::invalid_argument("invalid parallel layer range");
+            }
+        }
+    ).set_env("LLAMA_ARG_PARALLEL_LAYERS"));
+    add_opt(common_arg(
+        {"--parallel-branches"}, "N",
+        string_format("number of parallel streams when --parallel-layers is enabled, 2..8 (default: %d; branch 0 = anchor)", params.parallel_n_branches),
+        [](common_params & params, int value) {
+            if (value < 2 || value > 8) {
+                throw std::invalid_argument("parallel-branches must be between 2 and 8");
+            }
+            params.parallel_n_branches = value;
+        }
+    ).set_env("LLAMA_ARG_PARALLEL_BRANCHES"));
+    add_opt(common_arg(
+        {"--parallel-repeats"}, "N",
+        string_format("how many times to repeat the parallel fork-merge layer block, 1..8 (default: %d)", params.parallel_n_repeats),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 8) {
+                throw std::invalid_argument("parallel-repeats must be between 1 and 8");
+            }
+            params.parallel_n_repeats = value;
+        }
+    ).set_env("LLAMA_ARG_PARALLEL_REPEATS"));
+    add_opt(common_arg(
+        {"--parallel-seed"}, "S",
+        string_format("base RNG seed for parallel branches without an assigned cvec (default: %u)", params.parallel_seed),
+        [](common_params & params, int value) {
+            params.parallel_seed = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_PARALLEL_SEED"));
+    add_opt(common_arg(
+        {"--parallel-noise-scale"}, "F",
+        string_format("relative hypersphere perturbation scale for seeded parallel branches (default: %.3f)", (double) params.parallel_noise_scale),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f) {
+                throw std::invalid_argument("parallel-noise-scale must be >= 0");
+            }
+            params.parallel_noise_scale = v;
+        }
+    ).set_env("LLAMA_ARG_PARALLEL_NOISE_SCALE"));
+    add_opt(common_arg(
+        {"--parallel-noise-dynamic"},
+        "re-seed orthogonal parallel branch perturbations on every decode step instead of keeping a fixed subspace per branch",
+        [](common_params & params) {
+            params.parallel_noise_dynamic = true;
+        }
+    ).set_env("LLAMA_ARG_PARALLEL_NOISE_DYNAMIC"));
+    add_opt(common_arg(
+        {"--parallel-anchor-weight"}, "F",
+        string_format("weight of unperturbed anchor branch 0 in norm-preserving merge, 0..1 (default: %.2f)", (double) params.parallel_anchor_weight),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("parallel-anchor-weight must be in [0, 1]");
+            }
+            params.parallel_anchor_weight = v;
+        }
+    ).set_env("LLAMA_ARG_PARALLEL_ANCHOR_WEIGHT"));
+    add_opt(common_arg(
+        {"--parallel-repeat-alpha"}, "F",
+        string_format("residual blend damping between repeats when --parallel-repeats > 1, 0..1 (default: %.2f)", (double) params.parallel_repeat_alpha),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("parallel-repeat-alpha must be in [0, 1]");
+            }
+            params.parallel_repeat_alpha = v;
+        }
+    ).set_env("LLAMA_ARG_PARALLEL_REPEAT_ALPHA"));
+    add_opt(common_arg(
+        {"--parallel-cvec"}, "FNAME[:SCALE]",
+        "assign an optional control vector GGUF to the next explorer branch (repeatable; unassigned branches fall back to seeded orthogonal exploration)",
+        [](common_params & params, const std::string & value) {
+            for (const auto & item : parse_csv_row(value)) {
+                const size_t colon = item.rfind(':');
+                const size_t slash = item.find_last_of("/\\");
+                std::string fname = item;
+                float scale = 1.0f;
+                if (colon != std::string::npos && (slash == std::string::npos || colon > slash) && colon > 1) {
+                    fname = item.substr(0, colon);
+                    scale = std::stof(item.substr(colon + 1));
+                }
+                params.parallel_branch_cvecs.push_back({ scale, fname });
+            }
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

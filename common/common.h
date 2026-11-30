@@ -623,6 +623,17 @@ struct common_params {
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
 
+    int32_t  parallel_layer_start   = -1;    // inclusive start layer for parallel multi-branch execution (-1 = disabled)
+    int32_t  parallel_layer_end     = -1;    // inclusive end layer for parallel multi-branch execution (-1 = disabled)
+    int32_t  parallel_n_branches    = 3;     // number of parallel streams (branch 0 = anchor, 1..N-1 = explorers)
+    int32_t  parallel_n_repeats     = 1;     // number of times to repeat the parallel fork-merge block
+    uint32_t parallel_seed          = 42;    // base RNG seed for branches without an assigned cvec
+    float    parallel_noise_scale   = 0.05f; // relative hypersphere perturbation scale for seeded branches
+    float    parallel_anchor_weight = 0.5f;  // weight of branch 0 (anchor) in the norm-preserving merge
+    float    parallel_repeat_alpha  = 0.5f;  // residual blend factor between repeats when repeats > 1
+    bool     parallel_noise_dynamic = false; // re-seed orthogonal branch perturbations every token step
+    std::vector<common_control_vector_load_info> parallel_branch_cvecs; // optional per-branch cvecs (assigned to branches 1..N-1)
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)

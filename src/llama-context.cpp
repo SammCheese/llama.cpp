@@ -385,6 +385,16 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    cparams.parallel_layer_start   = params.parallel_layer_start;
+    cparams.parallel_layer_end     = params.parallel_layer_end;
+    cparams.parallel_n_branches    = params.parallel_n_branches;
+    cparams.parallel_n_repeats     = params.parallel_n_repeats;
+    cparams.parallel_seed          = params.parallel_seed;
+    cparams.parallel_noise_scale   = params.parallel_noise_scale;
+    cparams.parallel_anchor_weight = params.parallel_anchor_weight;
+    cparams.parallel_repeat_alpha  = params.parallel_repeat_alpha;
+    cparams.parallel_noise_dynamic = params.parallel_noise_dynamic;
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -1849,6 +1859,55 @@ bool llama_context::set_adapter_cvec_mode(llama_cvec_mode mode) {
     return true;
 }
 
+bool llama_context::set_parallel_branch_cvec(
+            int32_t   branch_idx,
+        const float * data,
+             size_t   len,
+            int32_t   n_embd) {
+    if (branch_idx < 0 || branch_idx >= 8) {
+        LLAMA_LOG_ERROR("%s: invalid branch_idx %d\n", __func__, branch_idx);
+        return false;
+    }
+
+    auto has_any = [&]() {
+        for (const auto & v : parallel_branch_cvecs) {
+            if (!v.empty()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool had_any = has_any();
+
+    if (data == nullptr || len == 0) {
+        if ((size_t) branch_idx < parallel_branch_cvecs.size()) {
+            parallel_branch_cvecs[branch_idx].clear();
+        }
+        if (had_any != has_any()) {
+            sched_need_reserve = true;
+            gf_res_prev_active = nullptr;
+        }
+        return true;
+    }
+
+    if (n_embd != (int32_t) model.hparams.n_embd) {
+        LLAMA_LOG_ERROR("%s: parallel branch cvec n_embd (%d) != model n_embd (%u)\n", __func__, n_embd, model.hparams.n_embd);
+        return false;
+    }
+
+    if ((size_t) branch_idx >= parallel_branch_cvecs.size()) {
+        parallel_branch_cvecs.resize((size_t) branch_idx + 1);
+    }
+    parallel_branch_cvecs[branch_idx].assign(data, data + len);
+
+    if (had_any != has_any()) {
+        sched_need_reserve = true;
+        gf_res_prev_active = nullptr;
+    }
+
+    return true;
+}
+
 void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
     const bool changed = (cparams.cb_eval != cb_eval) || (cparams.cb_eval_user_data != cb_eval_user_data);
     cparams.cb_eval           = cb_eval;
@@ -2963,6 +3022,12 @@ uint32_t llama_context::graph_max_nodes() const {
         res += cvec->get_n_nodes();
     }
 
+    if (cparams.parallel_layer_start >= 0 && cparams.parallel_layer_end >= cparams.parallel_layer_start && cparams.parallel_n_branches >= 2) {
+        const uint32_t n_par_layers = (uint32_t) (std::min<int32_t>(cparams.parallel_layer_end, (int32_t) model.hparams.n_layer_all - 1) - cparams.parallel_layer_start + 1);
+        const uint32_t n_repeats    = (uint32_t) std::max<int32_t>(1, cparams.parallel_n_repeats);
+        res += n_repeats * (n_par_layers * 160u + 64u + 8u * (uint32_t) cparams.parallel_n_branches);
+    }
+
     if (cparams.training) {
         res *= 4;
     }
@@ -3114,6 +3179,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.parallel_branch_cvecs =*/ &parallel_branch_cvecs,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -4479,6 +4545,14 @@ llama_context_params llama_context_default_params() {
         /*.type_v_swa                  =*/ GGML_TYPE_COUNT,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.parallel_layer_start        =*/ -1,
+        /*.parallel_layer_end          =*/ -1,
+        /*.parallel_n_branches         =*/ 3,
+        /*.parallel_n_repeats          =*/ 1,
+        /*.parallel_seed               =*/ 42,
+        /*.parallel_noise_scale        =*/ 0.05f,
+        /*.parallel_anchor_weight      =*/ 0.5f,
+        /*.parallel_repeat_alpha       =*/ 0.5f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -4487,6 +4561,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.parallel_noise_dynamic      =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -4922,6 +4997,17 @@ int32_t llama_set_adapter_cvec_mode(
         llama_context * ctx,
       llama_cvec_mode   mode) {
     bool res = ctx->set_adapter_cvec_mode(mode);
+
+    return res ? 0 : -1;
+}
+
+int32_t llama_set_parallel_branch_cvec(
+        llama_context * ctx,
+              int32_t   branch_idx,
+          const float * data,
+               size_t   len,
+              int32_t   n_embd) {
+    bool res = ctx->set_parallel_branch_cvec(branch_idx, data, len, n_embd);
 
     return res ? 0 : -1;
 }

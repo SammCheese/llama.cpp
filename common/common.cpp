@@ -1481,6 +1481,26 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         }
     }
 
+    if (!params.parallel_branch_cvecs.empty()) {
+        const int32_t n_layer = llama_model_n_layer(model);
+        for (size_t i = 0; i < params.parallel_branch_cvecs.size() && i + 1 < 8; ++i) {
+            std::vector<common_control_vector_load_info> one = { params.parallel_branch_cvecs[i] };
+            const auto cvec = common_control_vector_load(one, n_layer);
+            if (cvec.n_embd == -1) {
+                return res;
+            }
+            int err = llama_set_parallel_branch_cvec(
+                    lctx,
+                    (int32_t) (i + 1),
+                    cvec.data.data(),
+                    cvec.data.size(),
+                    cvec.n_embd);
+            if (err) {
+                return res;
+            }
+        }
+    }
+
     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
         bool ok = true;
 
@@ -1780,6 +1800,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+
+    cparams.parallel_layer_start   = params.parallel_layer_start;
+    cparams.parallel_layer_end     = params.parallel_layer_end;
+    cparams.parallel_n_branches    = std::min<int32_t>(8, std::max<int32_t>(params.parallel_n_branches, (int32_t) params.parallel_branch_cvecs.size() + 1));
+    cparams.parallel_n_repeats     = params.parallel_n_repeats;
+    cparams.parallel_seed          = params.parallel_seed;
+    cparams.parallel_noise_scale   = params.parallel_noise_scale;
+    cparams.parallel_anchor_weight = params.parallel_anchor_weight;
+    cparams.parallel_repeat_alpha  = params.parallel_repeat_alpha;
+    cparams.parallel_noise_dynamic = params.parallel_noise_dynamic;
 
     return cparams;
 }

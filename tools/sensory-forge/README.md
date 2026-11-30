@@ -25,10 +25,10 @@ Verify the math, orthogonalization, sanitizers, vector algebra, and GGUF round-t
   - Load curated defaults, drop-in `.json` sense folders (`--senses-dir`), or bootstrap brand-new senses directly from the model with `--new-sense "name: description"`.
   - Built-in **no-negation ("pink elephant") sanitizer** on negative pairs and **purple-prose / simile / euphemism filter** with multi-pass top-up regeneration on positive pairs.
   - **`--review-pairs`**: pauses after bootstrapping, prints the generated `probe_words`, positives, and negatives, and reloads the saved `.json` file from disk after you edit it (while keeping the model warm in VRAM/RAM), or lets you regenerate with a fresh seed (`r`), skip (`s`), or quit (`q`).
-- **RepE state-conditioned framing (`--framing state`, default)**:
-  - Evaluates identical neutral assistant continuations conditioned on contrasting state prefixes so harvested vectors capture the internal state rather than surface vocabulary overlap. Also supports classic `--framing pair` (`content` or `stem` pooling).
-- **2-subspace nuisance scrubbing with disk cache**:
-  - Extracts and caches `<|channel>thought` (`thought_axis_*.gguf`, for Gemma 4 templates) and a purple-prose/metaphor style axis (`prose_axis_*.gguf`, all templates) in `<out-dir>/.forge_cache/`, then Gram-Schmidt orthogonalizes both and projects the full 2D nuisance subspace out of every sense vector.
+- **Direct reactive harvesting (`--framing pair`, default) & RepE state framing (`--framing state`)**:
+  - Default `--framing pair` (`--pool-mode content`, `--method lda`) harvests direct reactive impulses for abrupt, overt runtime reactions; opt-in `--framing state` evaluates identical neutral assistant continuations for subtle background mood bias.
+- **Nuisance scrubbing with disk cache**:
+  - Extracts and caches `<|channel>thought` (`thought_axis_*.gguf`, enabled by default for Gemma 4 templates) and an optional purple-prose/metaphor style axis (`prose_axis_*.gguf`, opt-in via `--prose-scrub`) in `<out-dir>/.forge_cache/`, projecting the orthonormal nuisance subspace out of every sense vector.
 - **Layer-by-layer LOO-CV audit & band recommendation**:
   - Computes LOO cosine mean/min, LOO accuracy, pooled SNR, delta-origin SNR, residual norm `||h_l||`, and nuisance overlap per layer, automatically recommending a contiguous `il_start..=il_end` steering band.
 - **Incremental & full cross-sense orthogonalization**:
@@ -148,6 +148,7 @@ Each file in `--senses-dir` (or passed via `--custom-json`) can define either a 
 | `--only <a,b,...>` | Harvest only the specified comma-separated sense names |
 | `--new-sense "name: desc"` | Self-bootstrap a new sense from a 1-line description (repeatable) |
 | `--auto-pairs <int>` | Number of contrastive pairs to bootstrap per `--new-sense` (default: `20`) |
+| `--style <mode>` | Bootstrapped positive style: `reaction` (default, abrupt mid-thought reaction matching cognitive or physical domain) or `description` |
 | `--review-pairs` | Pause after bootstrapping to inspect/edit the saved JSON before harvesting (`Enter` reloads, `r` regenerates, `s` skips, `q` quits) |
 
 ### Harvesting, Calibration & Optimization
@@ -155,15 +156,15 @@ Each file in `--senses-dir` (or passed via `--custom-json`) can define either a 
 | Option | Description |
 | --- | --- |
 | `--template <mode>` | Prompt template: `gemma4` (default), `gemma4_bare`, or `raw` |
-| `--framing <mode>` | Contrast framing: `state` (default, RepE identical assistant tokens) or `pair` (pos vs neg text) |
+| `--framing <mode>` | Contrast framing: `pair` (default, direct pos vs neg text for overt reactions) or `state` (RepE calm neutral continuation for subtle background bias) |
 | `--pool-mode <mode>` | Token pooling for `--framing pair`: `content` (default) or `stem` |
-| `--method <mode>` | Direction estimator: `diff_mean` (default), `lda` (shrinkage Fisher LDA), or `raw_mean` |
+| `--method <mode>` | Direction estimator: `lda` (default, shrinkage Fisher LDA), `diff_mean`, or `raw_mean` |
 | `--scale-mode <mode>` | Vector magnitude scaling: `residual` (default, `residual_frac * ||h_l||`), `natural`, or `unit` |
 | `--residual-frac <float>` | Residual norm fraction per `strength=1.0` when `--scale-mode residual` (default: `0.01`) |
 | `--cache-dir <dir>` | Cache directory for `thought_axis` and `prose_axis` GGUFs (default: `<out-dir>/.forge_cache`) |
 | `--no-cache` | Disable disk caching of `thought_axis` and `prose_axis` |
 | `--no-thought-scrub` | Disable `<|channel>thought` orthogonal scrubbing |
-| `--no-prose-scrub` | Disable purple-prose/metaphor orthogonal scrubbing |
+| `--prose-scrub` | Enable purple-prose/metaphor orthogonal scrubbing (off by default to preserve reactive punch) |
 | `--no-prose-filter` | Disable purple-prose/simile filtering during `--new-sense` bootstrapping and `--on-policy` rollouts |
 | `--on-policy` | Generate on-policy model rollouts instead of static pairs |
 | `--on-policy-tokens <int>` | Max tokens per on-policy rollout (default: `24`) |

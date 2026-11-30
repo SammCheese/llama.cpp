@@ -885,6 +885,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const std::vector<std::vector<float>> * parallel_branch_cvecs = nullptr;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -984,6 +985,10 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.parallel_layer_start    == other.cparams.parallel_layer_start    &&
+            cparams.parallel_layer_end      == other.cparams.parallel_layer_end      &&
+            cparams.parallel_n_branches     == other.cparams.parallel_n_branches     &&
+            cparams.parallel_n_repeats      == other.cparams.parallel_n_repeats      &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1160,6 +1165,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const std::vector<std::vector<float>> * parallel_branch_cvecs = nullptr;
 
     const llama_hadamard * hdmd;
 

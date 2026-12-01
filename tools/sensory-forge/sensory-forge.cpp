@@ -1737,8 +1737,8 @@ static bool bootstrap_sense_pairs(
             : ("- \"positive\": array of " + std::to_string(ask_n) +
                " short, abrupt, genuine 1-sentence first-person mid-thought reactions or realizations (6 to 20 words each) as if '" + sense_name + "' just hit you right now mid-sentence. "
                "Match the exact domain of the description:\n"
-               "  * If cognitive/mental/emotional (e.g. uncertainty, realization, suspicion): write direct mid-thought interruptions, doubts, or urges to double-check (Example: \"Wait, hold on - I am not sure that figure is right, let me check it again.\"). NEVER invent bodily/panic symptoms like churning stomach, cold sweat, pounding heart, or trembling hands unless explicitly described.\n"
-               "  * If physical/sensory (e.g. shock, burn, cold draft, sudden touch): write an immediate startled physical reaction (Example: \"Ow - something sharp just snapped right against my hand!\").\n"
+               "  * If cognitive/mental/emotional (e.g. uncertainty, realization, suspicion): write direct mid-thought interruptions, doubts, or urges to double-check (Example: \"Wait, hold on. I am not sure that figure is right, let me check it again.\"). NEVER invent bodily/panic symptoms like churning stomach, cold sweat, pounding heart, or trembling hands unless explicitly described.\n"
+               "  * If physical/sensory (e.g. shock, burn, cold draft, sudden touch): write an immediate startled physical reaction (Example: \"Ow! something sharp just snapped right against my hand!\").\n"
                "  Vary sentence openings across every item and avoid repeating 'I feel'.\n");
 
         std::string user_req =

@@ -3154,6 +3154,56 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--dola-layers"}, "START-END",
+        "enable sparse DoLa (Decoding by Contrasting Layers) using premature layers START..END (e.g. 18-24 or 22; disabled by default)",
+        [](common_params & params, const std::string & value) {
+            const size_t sep = value.find_first_of("-,:");
+            if (sep == std::string::npos) {
+                const int32_t l = std::stoi(value);
+                params.dola_layer_start = l;
+                params.dola_layer_end   = l;
+            } else {
+                params.dola_layer_start = std::stoi(value.substr(0, sep));
+                params.dola_layer_end   = std::stoi(value.substr(sep + 1));
+            }
+            if (params.dola_layer_start < 0 || params.dola_layer_end < params.dola_layer_start) {
+                throw std::invalid_argument("invalid --dola-layers range");
+            }
+        }
+    ).set_env("LLAMA_ARG_DOLA_LAYERS"));
+    add_opt(common_arg(
+        {"--dola-alpha"}, "F",
+        string_format("sparse DoLa contrast strength, >= 0.0 (default: %.2f; 0.0 = identity)", params.dola_alpha),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f) {
+                throw std::invalid_argument("dola-alpha must be >= 0.0");
+            }
+            params.dola_alpha = v;
+        }
+    ).set_env("LLAMA_ARG_DOLA_ALPHA"));
+    add_opt(common_arg(
+        {"--dola-min-p"}, "F",
+        string_format("sparse DoLa adaptive plausibility threshold in [0.0, 1.0] (default: %.2f)", params.dola_min_p),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("dola-min-p must be in [0.0, 1.0]");
+            }
+            params.dola_min_p = v;
+        }
+    ).set_env("LLAMA_ARG_DOLA_MIN_P"));
+    add_opt(common_arg(
+        {"--dola-top-k"}, "N",
+        string_format("sparse DoLa candidate tokens projected per premature layer, 8..256 (default: %d)", params.dola_top_k),
+        [](common_params & params, int value) {
+            if (value < 8 || value > 256) {
+                throw std::invalid_argument("dola-top-k must be between 8 and 256");
+            }
+            params.dola_top_k = value;
+        }
+    ).set_env("LLAMA_ARG_DOLA_TOP_K"));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

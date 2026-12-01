@@ -2,15 +2,16 @@
 
 > **AI Disclaimer:** The fork-specific features, tooling, and documentation described in this document were largely written and iterated on with AI assistance. They are experimental extensions built for personal research and local inference workflows.
 
-This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds seven groups of extensions:
+This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds eight groups of extensions:
 
 1. **Compact K=V Global KV Cache for Gemma 4 & Gemma 4 Assistant**
-2. **Independent SWA KV Cache Quantization Types (`-ctks` / `-ctvs`)**
+2. **Independent SWA KV Cache Quantization Types (`-ctks` / `-ctvs`) & Quantized KV Rotation Defaults**
 3. **Declarative Attention Dynamic KV Chunk Masking (`--declarative-attn`)**
 4. **Extended Control Vector (`cvec`) Steering Engine & Live Bridge C APIs**
 5. **Native `llama-sensory-forge` Control Vector Harvester & Optimizer Tool**
 6. **Gemma 4 Graph & MoE Cache (`--moe-cache-mib`) Optimizations**
 7. **Parallel Multi-Branch Layer Execution (`--parallel-layers`) for Gemma 4**
+8. **Sparse DoLa (Decoding by Contrasting Layers, `--dola-layers`) for Gemma 4**
 
 ---
 
@@ -31,13 +32,16 @@ Gemma 4 global attention layers share K and V projections (`wv == nullptr`) and 
 
 ---
 
-## 2. Independent SWA KV Cache Types (`-ctks` / `-ctvs`)
+## 2. Independent SWA KV Cache Types (`-ctks` / `-ctvs`) & Quantized KV Rotation Defaults
 
 Hybrid Sliding-Window Attention (SWA) + global attention models (such as Gemma 4) often tolerate different quantization precision on short-window SWA layers versus long-range global layers.
 
 - **New CLI options & environment variables:**
   - `-ctks, --cache-type-k-swa <TYPE>` (`LLAMA_ARG_CACHE_TYPE_K_SWA`) - KV cache data type for SWA K layers (defaults to inheriting `-ctk`).
   - `-ctvs, --cache-type-v-swa <TYPE>` (`LLAMA_ARG_CACHE_TYPE_V_SWA`) - KV cache data type for SWA V layers (defaults to inheriting `-ctv`).
+- **Quantized KV rotation defaults (`src/llama-kv-cache.cpp`):**
+  - Enables randomized Rademacher signs (`attn_rot_signs = true`) by default whenever quantized KV Hadamard rotation is active (override with `LLAMA_ATTN_ROT_SIGNS=0`).
+  - Expands default non-compact V Hadamard block size from `64` up to `256` when `n_embd_head_v` is divisible by it (e.g. Gemma 4 SWA `d_head = 256`; override with `LLAMA_ATTN_ROT_V=...`).
 - **New C API fields (`include/llama.h`):**
   - `llama_context_params::type_k_swa` (default `GGML_TYPE_COUNT` = inherit `type_k`)
   - `llama_context_params::type_v_swa` (default `GGML_TYPE_COUNT` = inherit `type_v`)
@@ -45,7 +49,7 @@ Hybrid Sliding-Window Attention (SWA) + global attention models (such as Gemma 4
   ```sh
   llama-server -m gemma4.gguf -ctk f16 -ctv f16 -ctks q8_0 -ctvs q8_0
   ```
-- **Modified files:** `include/llama.h`, `common/common.h`, `common/common.cpp`, `common/arg.cpp`, `src/llama-memory.h`, `src/llama-context.cpp`, `src/llama-kv-cache-iswa.cpp`.
+- **Modified files:** `include/llama.h`, `common/common.h`, `common/common.cpp`, `common/arg.cpp`, `src/llama-memory.h`, `src/llama-context.cpp`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.cpp`.
 
 ---
 
@@ -77,6 +81,7 @@ Extends `llama.cpp`'s control vector support for zero-stall, token-by-token live
   - `LLAMA_CVEC_MODE_ADD` (`0`) - standard upstream additive steering (`h + v`).
   - `LLAMA_CVEC_MODE_NORM_PRESERVING` (`1`) - spherical on-manifold rotation preserving the original residual norm `||h||`: `||h|| * (h + v) / ||h + v||`.
   - `LLAMA_CVEC_MODE_CLAMPED` (`2`) - homeostatic ceiling that pushes along `unit(v)` only up to the target magnitude `||v||` without overshooting if the hidden state is already aligned with `v`.
+  - `LLAMA_CVEC_MODE_REL_NORM_PRESERVING` (`3`) - relative-norm spherical rotation `||h|| * unit(h + ||h|| * v)`, keeping steering angle invariant to per-layer residual scale (`layer_output_scale`).
 - **Runtime eval callback (`llama_set_eval_callback`):**
   - `LLAMA_API void llama_set_eval_callback(struct llama_context * ctx, ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);`
   - Allows attaching or detaching a `ggml_backend_sched_eval_callback` on an existing `llama_context` at runtime (for live activation harvesting or proprioception telemetry).
@@ -101,7 +106,8 @@ Adds a standalone C++ tool (`tools/sensory-forge/`) for harvesting, auditing, sc
 
 Reduces per-token kernel launch overhead in `gemma4.cpp` and improves hybrid GPU/CPU throughput when running offloaded MoE models with `--moe-cache-mib` and `--moe-cache-cpu-share`.
 
-- **Gemma 4 graph optimizations (`src/models/gemma4.cpp`):**
+- **Gemma 4 graph optimizations (`src/models/gemma4.cpp`, `src/models/gemma4-assistant.cpp`):**
+  - Folds uniform scalar `attn_k_norm` and `attn_q_norm` weights directly into FP32 `kq_scale` across all SWA and global layers (plus matching `gemma4-assistant` cross-attention), preserving unit-RMS dynamic range in SWA/global KV caches and eliminating per-layer norm scale ops.
   - Guarded `ggml_cont` on fused `wqkv` Q/K/V slices with `if (!ggml_is_contiguous(...))` so single-token decode avoids redundant copies on SWA layers with fused `attn_qkv.weight`.
   - Made `ffn_gate_inp.scale` optional (`TENSOR_NOT_REQUIRED`): GGUFs with `ffn_gate_inp.scale / sqrt(n_embd)` pre-folded into `ffn_gate_inp.weight` skip both `ggml_mul` and `ggml_scale`; unmodified GGUFs use `build_norm(attn_out, ffn_gate_inp_s)` for CUDA `RMS_NORM+MUL` fusion and apply `1/sqrt(n_embd)` to the smaller `[n_expert]` logits tensor.
 - **MoE cache improvements (`src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`):**
@@ -138,14 +144,34 @@ Forks a configurable contiguous range of Gemma 4 layers (`il_start..il_end`) int
 
 ---
 
+## 8. Sparse DoLa (Decoding by Contrasting Layers, `--dola-layers`)
+
+Contrasts final-layer logits against dynamically selected premature layers inside the Gemma 4 graph using only the top-K candidate rows of `lm_head`, avoiding full-vocabulary early-exit projections and preserving CUDA graph reuse.
+
+- **How it works (`src/models/gemma4.cpp`, `src/llama-context.cpp`):**
+  - Captures up to 6 evenly spaced premature residual states from `dola_layer_start..dola_layer_end` (active when `1 <= n_outputs <= 8`).
+  - Selects the top-K final candidate token IDs via `ggml_top_k`, gathers only those K rows of `output.weight`, projects the stacked `output_norm`-normalized premature states onto those K candidates with Gemma 4 final logit softcapping, and outputs `[K, M, n_outputs]`.
+  - In `llama_context::decode()`, picks the premature layer with maximum Jensen-Shannon divergence from the final layer on the top-K support and adjusts plausible candidates (`p >= dola_min_p * p_max`) via `logit += dola_alpha * (log P_final - log P_early)`. Setting `--dola-alpha 0` is an exact identity.
+- **New CLI options & environment variables:**
+  - `--dola-layers START-END` (`LLAMA_ARG_DOLA_LAYERS`) - inclusive premature layer range (e.g. `18-24` or `22`; disabled by default).
+  - `--dola-alpha F` (`LLAMA_ARG_DOLA_ALPHA`) - contrast strength `>= 0.0` (default: `0.50`).
+  - `--dola-min-p F` (`LLAMA_ARG_DOLA_MIN_P`) - adaptive plausibility threshold in `[0.0, 1.0]` (default: `0.10`).
+  - `--dola-top-k N` (`LLAMA_ARG_DOLA_TOP_K`) - number of top candidate rows projected per premature layer, `8..256` (default: `64`).
+- **New C API (`include/llama.h`):**
+  - `llama_context_params::{dola_layer_start, dola_layer_end, dola_top_k, dola_alpha, dola_min_p}`
+- **Modified files:** `include/llama.h`, `src/llama-cparams.h`, `src/llama-context.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `src/models/gemma4.cpp`, `common/common.h`, `common/common.cpp`, `common/arg.cpp`.
+
+---
+
 ## Summary of New CLI Flags & C APIs
 
 | Area | New CLI Flags / Env Vars | New Public C API Symbols (`include/llama.h`) |
 | --- | --- | --- |
 | Compact Gemma 4 K=V | Automatic (`*.attention.compact_kv_prepermuted` GGUF opt-in, `LLAMA_KV_COMPACT_DISABLE=1` to disable) | *(internal KV & CUDA FlashAttention optimization)* |
-| SWA KV Cache Types | `-ctks` / `--cache-type-k-swa`, `-ctvs` / `--cache-type-v-swa` (`LLAMA_ARG_CACHE_TYPE_{K,V}_SWA`) | `llama_context_params::{type_k_swa, type_v_swa}` |
+| SWA KV Cache Types & Rotation | `-ctks` / `--cache-type-k-swa`, `-ctvs` / `--cache-type-v-swa` (`LLAMA_ARG_CACHE_TYPE_{K,V}_SWA`), default Rademacher signs & `n_rot_v <= 256` | `llama_context_params::{type_k_swa, type_v_swa}` |
 | Declarative Attention | `--declarative-attn`, `--da-chunk-size` (`LLAMA_ARG_DECLARATIVE_ATTN`, `LLAMA_ARG_DA_CHUNK_SIZE`) | `struct llama_pos_range`, `llama_memory_seq_mask_set` |
 | Extended cvec & Hooks | Used by `llama-sensory-forge` and runtime steering bridges | `enum llama_cvec_mode`, `llama_set_adapter_cvec_mode`, `llama_set_eval_callback`, `llama_batch_ext_n_tokens`, `llama_batch_ext_get_seq_id` |
 | Sensory Forge | `llama-sensory-forge` CLI (see [README](../tools/sensory-forge/README.md)) | *(uses above C APIs)* |
 | Gemma 4 & MoE Cache | Automatic with `-cmoe` / `--moe-cache-mib` | *(internal graph & MoE cache scheduler optimizations)* |
 | Parallel Multi-Branch | `--parallel-layers`, `--parallel-branches`, `--parallel-repeats`, `--parallel-seed`, `--parallel-noise-scale`, `--parallel-noise-dynamic`, `--parallel-anchor-weight`, `--parallel-repeat-alpha`, `--parallel-cvec` | `llama_context_params::parallel_*`, `llama_set_parallel_branch_cvec` |
+| Sparse DoLa | `--dola-layers`, `--dola-alpha`, `--dola-min-p`, `--dola-top-k` | `llama_context_params::dola_*` |

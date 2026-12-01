@@ -401,10 +401,29 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     const bool needs_unmasked_nextn =
         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 
+    const int32_t dola_start = cparams.dola_layer_start;
+    const int32_t dola_end   = dola_start >= 0 ? std::min<int32_t>(cparams.dola_layer_end, n_layer - 2) : -1;
+    const bool use_dola =
+        dola_start >= 0 && dola_end >= dola_start &&
+        !cparams.embeddings &&
+        n_outputs >= 1 && n_outputs <= 8;
+
+    std::vector<bool> dola_tap(n_layer, false);
+    if (use_dola) {
+        const int32_t span = dola_end - dola_start + 1;
+        const int32_t step = span > 6 ? 2 : 1;
+        int32_t count = 0;
+        for (int32_t il = dola_start; il <= dola_end && count < 6; il += step) {
+            dola_tap[il] = true;
+            ++count;
+        }
+        dola_tap[dola_end] = true;
+    }
+
     // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
     bool prune_shared = !needs_unmasked_nextn &&
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
-                        !cparams.embeddings;
+                        !cparams.embeddings && !use_dola;
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
         prune_shared = !cparams.embeddings_layer_inp[il];
     }
@@ -482,12 +501,22 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         } else {
             Qcur = build_lora_mm(model.layers[il].wq, cur);
         }
+        const int  il_kv      = (int) hparams.kv_source(il);
+        const bool is_compact = !hparams.is_swa(il) && attn_cur->mctx->get_base()->is_compact_k_eq_v();
+        const bool q_scalar   = model.layers[il].attn_q_norm_is_scalar;
+        const bool k_scalar   = model.layers[il_kv].attn_k_norm_is_scalar;
+        const float kq_scale  = hparams.f_attention_scale
+            * (q_scalar ? model.layers[il].attn_q_norm_scalar : 1.0f)
+            * (k_scalar ? model.layers[il_kv].attn_k_norm_scalar : 1.0f);
+
         {
             cb(Qcur, "Qcur", il);
 
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows_cur);
 
-            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+            Qcur = q_scalar
+                ? ggml_rms_norm(ctx0, Qcur, hparams.f_norm_rms_eps)
+                : build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
 
             Qcur = build_rope(Qcur, inp_pos_cur, il);
@@ -495,13 +524,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         }
 
         // self-attention
-        const int   il_kv      = (int) hparams.kv_source(il);
-        const bool  is_compact = !hparams.is_swa(il) && attn_cur->mctx->get_base()->is_compact_k_eq_v();
-        const bool  k_scalar   = is_compact && model.layers[il_kv].attn_k_norm_is_scalar;
-
         if (is_compact) {
-            const int64_t n_rot      = attn_cur->mctx->get_base()->get_n_rot_k_eq_v();
-            const float   kq_scale   = k_scalar ? hparams.f_attention_scale * model.layers[il_kv].attn_k_norm_scalar : hparams.f_attention_scale;
+            const int64_t n_rot = attn_cur->mctx->get_base()->get_n_rot_k_eq_v();
 
             auto slice0 = [&](ggml_tensor * x, int64_t off, int64_t len) -> ggml_tensor * {
                 return ggml_view_3d(ctx0, x, len, x->ne[1], x->ne[2], x->nb[1], x->nb[2], (size_t) off * ggml_element_size(x));
@@ -620,7 +644,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+            Kcur = k_scalar
+                ? ggml_rms_norm(ctx0, Kcur, hparams.f_norm_rms_eps)
+                : build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
 
             cb(Kcur, "Kcur_normed", il);
@@ -632,12 +658,12 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
             cur = build_attn(attn_cur, model.layers[il].wo,
                     nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
-                    hparams.f_attention_scale, il);
+                    kq_scale, il);
         } else {
             // reuse KV cache of earlier layers
             cur = build_attn(attn_cur,
                     model.layers[il].wo, nullptr,
-                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, kq_scale, il);
         }
 
         // keep all rows when extracting unmasked nextn embeddings (MTP target needs the hidden state for every token)
@@ -775,6 +801,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         return cur;
     };
 
+    std::vector<ggml_tensor *> dola_h;
+
     if (!use_parallel) {
         for (int il = 0; il < n_layer; ++il) {
             if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
@@ -813,10 +841,16 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             }
 
             inpL = run_layer(il, inpL, inp_pos, inp_pos, inp_attn, n_rows, true, nullptr);
+            if (use_dola && dola_tap[il]) {
+                dola_h.push_back(inpL);
+            }
         }
     } else {
         for (int il = 0; il < par_start; ++il) {
             inpL = run_layer(il, inpL, inp_pos, inp_pos, inp_attn, n_tokens, true, nullptr);
+            if (use_dola && dola_tap[il]) {
+                dola_h.push_back(inpL);
+            }
         }
 
         // prepare parallel branch inputs (orthogonal seeded directions and optional per-branch cvecs)
@@ -886,6 +920,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                             cvec_dirs_t->nb[1], cvec_dirs_t->nb[2], (size_t) slot * cvec_dirs_t->nb[3]);
                 }
                 br = run_layer(il, br, inp_pos_br, inp_pos, &inp_attn_br, n_rows_br, r == 0, cvec_il);
+                if (use_dola && r + 1 == par_R && dola_tap[il]) {
+                    dola_h.push_back(ggml_view_2d(ctx0, br, n_embd, n_tokens, br->nb[1], 0));
+                }
             }
 
             // merge all par_B streams back to [n_embd, n_tokens], preserving anchor norm ||b0||
@@ -915,6 +952,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
         for (int il = par_end + 1; il < n_layer; ++il) {
             inpL = run_layer(il, inpL, inp_pos, inp_pos, inp_attn, n_tokens, true, nullptr);
+            if (use_dola && dola_tap[il]) {
+                dola_h.push_back(inpL);
+            }
         }
     }
     cur = inpL;
@@ -951,6 +991,48 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+
+    if (use_dola && !dola_h.empty()) {
+        const int32_t dola_k = std::min<int32_t>(std::max<int32_t>(cparams.dola_top_k, 8), (int32_t) std::min<int64_t>(256, cur->ne[0]));
+        const int64_t n_out  = cur->ne[1];
+        const int64_t n_m    = (int64_t) dola_h.size();
+
+        // project premature hidden states only onto the top-K final candidate rows of lm_head
+        ggml_tensor * top_ids = ggml_top_k(ctx0, cur, dola_k); // [K, n_out]
+        ggml_set_output(top_ids);
+        ggml_build_forward_expand(gf, top_ids);
+
+        ggml_tensor * top_ids_flat = ggml_reshape_1d(ctx0, top_ids, dola_k * n_out);
+        ggml_tensor * w_sub = ggml_get_rows(ctx0, model.output, top_ids_flat); // [n_embd, K * n_out]
+        w_sub = ggml_reshape_3d(ctx0, w_sub, n_embd, dola_k, n_out);
+
+        ggml_tensor * h_stack = nullptr;
+        for (int64_t m = 0; m < n_m; ++m) {
+            ggml_tensor * hm = dola_h[m];
+            if (hm->ne[1] != n_out) {
+                GGML_ASSERT(inp_out_ids != nullptr);
+                hm = ggml_get_rows(ctx0, hm, inp_out_ids);
+            }
+            if (!ggml_is_contiguous(hm)) {
+                hm = ggml_cont(ctx0, hm);
+            }
+            hm = ggml_reshape_3d(ctx0, hm, n_embd, 1, n_out);
+            h_stack = (h_stack == nullptr) ? hm : ggml_concat(ctx0, h_stack, hm, 1);
+        }
+        h_stack = build_norm(h_stack, model.output_norm, nullptr, LLM_NORM_RMS, -1); // [n_embd, M, n_out]
+
+        ggml_tensor * dola_logits = ggml_mul_mat(ctx0, w_sub, h_stack); // [K, M, n_out]
+        if (hparams.f_final_logit_softcapping) {
+            dola_logits = ggml_scale(ctx0, dola_logits, 1.0f / hparams.f_final_logit_softcapping);
+            dola_logits = ggml_tanh(ctx0, dola_logits);
+            dola_logits = ggml_scale(ctx0, dola_logits, hparams.f_final_logit_softcapping);
+        }
+        ggml_set_output(dola_logits);
+        ggml_build_forward_expand(gf, dola_logits);
+
+        res->t_dola_ids    = top_ids;
+        res->t_dola_logits = dola_logits;
+    }
 }
 
 class llm_graph_input_gemma4_ple : public llm_graph_input_i {

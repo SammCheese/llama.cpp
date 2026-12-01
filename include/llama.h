@@ -420,6 +420,12 @@ extern "C" {
         float    parallel_anchor_weight; // weight of branch 0 (anchor) in the norm-preserving merge
         float    parallel_repeat_alpha;  // residual blend factor between repeats when parallel_n_repeats > 1
 
+        int32_t  dola_layer_start;       // inclusive start layer for sparse DoLa premature-layer contrast (-1 = disabled)
+        int32_t  dola_layer_end;         // inclusive end layer for sparse DoLa premature-layer contrast (-1 = disabled)
+        int32_t  dola_top_k;             // number of top final-layer candidate tokens projected per premature layer (default: 64)
+        float    dola_alpha;             // contrastive decoding strength (0.0 = identity, typical 0.3..0.8)
+        float    dola_min_p;             // adaptive plausibility threshold relative to max probability (default: 0.1)
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
@@ -772,9 +778,10 @@ extern "C" {
             float * scales);
 
     enum llama_cvec_mode {
-        LLAMA_CVEC_MODE_ADD             = 0,
-        LLAMA_CVEC_MODE_NORM_PRESERVING = 1,
-        LLAMA_CVEC_MODE_CLAMPED         = 2,
+        LLAMA_CVEC_MODE_ADD                 = 0,
+        LLAMA_CVEC_MODE_NORM_PRESERVING     = 1,
+        LLAMA_CVEC_MODE_CLAMPED             = 2,
+        LLAMA_CVEC_MODE_REL_NORM_PRESERVING = 3,
     };
 
     // Apply a loaded control vector to a llama_context, or if data is NULL, clear

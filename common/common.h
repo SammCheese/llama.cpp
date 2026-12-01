@@ -635,6 +635,12 @@ struct common_params {
     bool     parallel_noise_dynamic = false; // re-seed orthogonal branch perturbations every token step
     std::vector<common_control_vector_load_info> parallel_branch_cvecs; // optional per-branch cvecs (assigned to branches 1..N-1)
 
+    int32_t  dola_layer_start       = -1;    // inclusive start layer for sparse DoLa premature-layer contrast (-1 = disabled)
+    int32_t  dola_layer_end         = -1;    // inclusive end layer for sparse DoLa premature-layer contrast (-1 = disabled)
+    int32_t  dola_top_k             = 64;    // number of top final-layer candidates projected per premature layer
+    float    dola_alpha             = 0.5f;  // DoLa contrast strength (0.0 = identity)
+    float    dola_min_p             = 0.1f;  // DoLa adaptive plausibility threshold relative to max probability
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)

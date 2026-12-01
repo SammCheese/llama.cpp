@@ -331,7 +331,8 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
-        attn_rot_signs = env_rot_signs != nullptr && atoi(env_rot_signs) != 0;
+        // randomized Rademacher signs prevent DC-channel spikes under Hadamard rotation; default on unless explicitly disabled
+        attn_rot_signs = env_rot_signs == nullptr || atoi(env_rot_signs) != 0;
 
         bool attn_rot_k =
             !attn_rot_disable &&
@@ -389,6 +390,9 @@ llama_kv_cache::llama_kv_cache(
             }
             if (attn_rot_v) {
                 n_rot_v = 64;
+                while (n_rot_v < 256 && n_embd_head_v_all % (2*n_rot_v) == 0) {
+                    n_rot_v *= 2;
+                }
                 if (env_rot_v != nullptr) {
                     const int req = atoi(env_rot_v);
                     if (req == 0) {

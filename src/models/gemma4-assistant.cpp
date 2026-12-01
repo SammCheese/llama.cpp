@@ -145,9 +145,19 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
         ggml_tensor * cur_norm = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur_norm, "attn_norm", il);
 
+        const int il_other    = (int) model_other->hparams.n_layer() - (hparams.is_swa(il) ? 2 : 1);
+        const int il_other_kv = (int) model_other->hparams.kv_source(il_other);
+        const bool q_scalar   = model.layers[il].attn_q_norm_is_scalar;
+        const bool k_scalar   = model_other->layers[il_other_kv].attn_k_norm_is_scalar;
+        const float kq_scale  = hparams.f_attention_scale
+            * (q_scalar ? model.layers[il].attn_q_norm_scalar : 1.0f)
+            * (k_scalar ? model_other->layers[il_other_kv].attn_k_norm_scalar : 1.0f);
+
         ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur_norm);
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
-        Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+        Qcur = q_scalar
+            ? ggml_rms_norm(ctx0, Qcur, hparams.f_norm_rms_eps)
+            : build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
         cb(Qcur, "Qcur_normed", il);
 
         Qcur = build_rope(Qcur, inp_pos, il);
@@ -155,12 +165,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
 
         const bool is_compact = !hparams.is_swa(il) && inp_attn->mctx->get_base()->is_compact_k_eq_v();
         if (is_compact) {
-            const int64_t n_rot      = inp_attn->mctx->get_base()->get_n_rot_k_eq_v();
-
-            const int il_other    = (int) model_other->hparams.n_layer() - 1;
-            const int il_other_kv = (int) model_other->hparams.kv_source(il_other);
-            const bool k_scalar   = model_other->layers[il_other_kv].attn_k_norm_is_scalar;
-            const float kq_scale  = k_scalar ? hparams.f_attention_scale * model_other->layers[il_other_kv].attn_k_norm_scalar : hparams.f_attention_scale;
+            const int64_t n_rot = inp_attn->mctx->get_base()->get_n_rot_k_eq_v();
 
             auto slice0 = [&](ggml_tensor * x, int64_t off, int64_t len) -> ggml_tensor * {
                 return ggml_view_3d(ctx0, x, len, x->ne[1], x->ne[2], x->nb[1], x->nb[2], (size_t) off * ggml_element_size(x));
@@ -214,7 +219,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
             }
         } else {
             cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
-                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, kq_scale, il);
         }
 
         if (il == n_layer_nextn - 1 && inp_out_ids) {

@@ -287,6 +287,8 @@ struct llama_layer {
     struct ggml_tensor * attn_k_norm     = nullptr;
     struct ggml_tensor * attn_k_norm_b   = nullptr;
 
+    bool  attn_q_norm_is_scalar = false;
+    float attn_q_norm_scalar    = 1.0f;
     bool  attn_k_norm_is_scalar = false;
     float attn_k_norm_scalar    = 1.0f;
     struct ggml_tensor * attn_out_norm   = nullptr;

@@ -1811,6 +1811,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.parallel_repeat_alpha  = params.parallel_repeat_alpha;
     cparams.parallel_noise_dynamic = params.parallel_noise_dynamic;
 
+    cparams.dola_layer_start       = params.dola_layer_start;
+    cparams.dola_layer_end         = params.dola_layer_end;
+    cparams.dola_top_k             = params.dola_top_k;
+    cparams.dola_alpha             = params.dola_alpha;
+    cparams.dola_min_p             = params.dola_min_p;
+
     return cparams;
 }
 

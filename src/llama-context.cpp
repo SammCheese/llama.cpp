@@ -365,6 +365,12 @@ llama_context::llama_context(
     cparams.parallel_repeat_alpha  = params.parallel_repeat_alpha;
     cparams.parallel_noise_dynamic = params.parallel_noise_dynamic;
 
+    cparams.dola_layer_start       = params.dola_layer_start;
+    cparams.dola_layer_end         = params.dola_layer_end;
+    cparams.dola_top_k             = params.dola_top_k;
+    cparams.dola_alpha             = params.dola_alpha;
+    cparams.dola_min_p             = params.dola_min_p;
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -2485,7 +2491,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        auto * t_dola_ids    = res->get_dola_ids();
+        auto * t_dola_logits = res->get_dola_logits();
+        const bool apply_dola = t_dola_ids && t_dola_logits && cparams.dola_alpha > 0.0f;
+
+        if (logits.data && t_logits && n_outputs > 0 && (apply_dola || needs_raw_logits(ubatch, sampling.samplers))) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2496,6 +2506,101 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+
+                if (apply_dola) {
+                    const int64_t dola_k = t_dola_ids->ne[0];
+                    const int64_t dola_m = t_dola_logits->ne[1];
+                    const int64_t dola_o = t_dola_logits->ne[2];
+                    if (dola_o == n_outputs && dola_k > 0 && dola_m > 0) {
+                        std::vector<int32_t> dola_ids((size_t) dola_k * dola_o);
+                        std::vector<float>   dola_l((size_t) dola_k * dola_m * dola_o);
+
+                        ggml_backend_t backend_ids = ggml_backend_sched_get_tensor_backend(sched.get(), t_dola_ids);
+                        ggml_backend_t backend_dl  = ggml_backend_sched_get_tensor_backend(sched.get(), t_dola_logits);
+                        ggml_backend_tensor_get_async(backend_ids, t_dola_ids,    dola_ids.data(), 0, dola_ids.size() * sizeof(int32_t));
+                        ggml_backend_tensor_get_async(backend_dl,  t_dola_logits, dola_l.data(),   0, dola_l.size()   * sizeof(float));
+
+                        ggml_backend_synchronize(backend_res);
+                        if (backend_ids != backend_res) {
+                            ggml_backend_synchronize(backend_ids);
+                        }
+                        if (backend_dl != backend_res && backend_dl != backend_ids) {
+                            ggml_backend_synchronize(backend_dl);
+                        }
+
+                        const float alpha = cparams.dola_alpha;
+                        const float min_p = std::clamp(cparams.dola_min_p, 0.0f, 1.0f);
+                        std::vector<float> log_p_fin((size_t) dola_k);
+                        std::vector<float> p_fin((size_t) dola_k);
+                        std::vector<float> log_p_e((size_t) dola_k * dola_m);
+
+                        for (int64_t o = 0; o < n_outputs; ++o) {
+                            float * row = logits_out + o * n_vocab;
+                            const int32_t * ids = dola_ids.data() + o * dola_k;
+
+                            float max_f = -1e30f;
+                            for (int64_t k = 0; k < dola_k; ++k) {
+                                const int32_t tid = ids[k];
+                                if (tid >= 0 && tid < (int32_t) n_vocab) {
+                                    max_f = std::max(max_f, row[tid]);
+                                }
+                            }
+                            double sum_f = 0.0;
+                            for (int64_t k = 0; k < dola_k; ++k) {
+                                const int32_t tid = ids[k];
+                                const float v = (tid >= 0 && tid < (int32_t) n_vocab) ? row[tid] : -1e30f;
+                                sum_f += std::exp((double) (v - max_f));
+                            }
+                            const float lse_f = max_f + (float) std::log(std::max(sum_f, 1e-30));
+                            float p_max = 0.0f;
+                            for (int64_t k = 0; k < dola_k; ++k) {
+                                const int32_t tid = ids[k];
+                                const float v = (tid >= 0 && tid < (int32_t) n_vocab) ? row[tid] : -1e30f;
+                                log_p_fin[k] = v - lse_f;
+                                p_fin[k]     = std::exp(log_p_fin[k]);
+                                p_max        = std::max(p_max, p_fin[k]);
+                            }
+
+                            // pick premature layer with maximum JSD from the final layer
+                            int64_t best_m = 0;
+                            double best_jsd = -1.0;
+                            for (int64_t m = 0; m < dola_m; ++m) {
+                                const float * el = dola_l.data() + ((size_t) o * dola_m + m) * dola_k;
+                                float max_e = -1e30f;
+                                for (int64_t k = 0; k < dola_k; ++k) {
+                                    max_e = std::max(max_e, el[k]);
+                                }
+                                double sum_e = 0.0;
+                                for (int64_t k = 0; k < dola_k; ++k) {
+                                    sum_e += std::exp((double) (el[k] - max_e));
+                                }
+                                const float lse_e = max_e + (float) std::log(std::max(sum_e, 1e-30));
+                                float * lp_m = log_p_e.data() + m * dola_k;
+                                double jsd = 0.0;
+                                for (int64_t k = 0; k < dola_k; ++k) {
+                                    lp_m[k] = el[k] - lse_e;
+                                    const double pf = std::max((double) p_fin[k], 1e-12);
+                                    const double pe = std::max(std::exp((double) lp_m[k]), 1e-12);
+                                    const double pm = 0.5 * (pf + pe);
+                                    jsd += 0.5 * (pf * std::log(pf / pm) + pe * std::log(pe / pm));
+                                }
+                                if (jsd > best_jsd) {
+                                    best_jsd = jsd;
+                                    best_m   = m;
+                                }
+                            }
+
+                            const float * lp_best = log_p_e.data() + best_m * dola_k;
+                            const float thresh = min_p * p_max;
+                            for (int64_t k = 0; k < dola_k; ++k) {
+                                const int32_t tid = ids[k];
+                                if (tid >= 0 && tid < (int32_t) n_vocab && p_fin[k] >= thresh) {
+                                    row[tid] += alpha * (log_p_fin[k] - lp_best[k]);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2996,6 +3101,10 @@ uint32_t llama_context::graph_max_nodes() const {
         const uint32_t n_par_layers = (uint32_t) (std::min<int32_t>(cparams.parallel_layer_end, (int32_t) model.hparams.n_layer_all - 1) - cparams.parallel_layer_start + 1);
         const uint32_t n_repeats    = (uint32_t) std::max<int32_t>(1, cparams.parallel_n_repeats);
         res += n_repeats * (n_par_layers * 160u + 64u + 8u * (uint32_t) cparams.parallel_n_branches);
+    }
+
+    if (cparams.dola_layer_start >= 0 && cparams.dola_layer_end >= cparams.dola_layer_start) {
+        res += 64u;
     }
 
     if (cparams.training) {
@@ -4523,6 +4632,11 @@ llama_context_params llama_context_default_params() {
         /*.parallel_noise_scale        =*/ 0.05f,
         /*.parallel_anchor_weight      =*/ 0.5f,
         /*.parallel_repeat_alpha       =*/ 0.5f,
+        /*.dola_layer_start            =*/ -1,
+        /*.dola_layer_end              =*/ -1,
+        /*.dola_top_k                  =*/ 64,
+        /*.dola_alpha                  =*/ 0.5f,
+        /*.dola_min_p                  =*/ 0.1f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

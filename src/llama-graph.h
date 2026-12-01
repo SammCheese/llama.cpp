@@ -989,6 +989,9 @@ struct llm_graph_params {
             cparams.parallel_layer_end      == other.cparams.parallel_layer_end      &&
             cparams.parallel_n_branches     == other.cparams.parallel_n_branches     &&
             cparams.parallel_n_repeats      == other.cparams.parallel_n_repeats      &&
+            cparams.dola_layer_start        == other.cparams.dola_layer_start        &&
+            cparams.dola_layer_end          == other.cparams.dola_layer_end          &&
+            cparams.dola_top_k              == other.cparams.dola_top_k              &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1018,6 +1021,8 @@ public:
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_dola_ids()    const { return t_dola_ids; }
+    ggml_tensor * get_dola_logits() const { return t_dola_logits; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1059,6 +1064,8 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_dola_ids    = nullptr; // [dola_k, n_outputs] top-K final candidate token IDs
+    ggml_tensor * t_dola_logits = nullptr; // [dola_k, n_premature, n_outputs] premature layer logits on top-K candidates
 
     std::vector<ggml_tensor *> t_layer_inp;
 

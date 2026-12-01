@@ -2,7 +2,7 @@
 
 > **AI Disclaimer:** The fork-specific features, tooling, and documentation described in this document were largely written and iterated on with AI assistance. They are experimental extensions built for personal research and local inference workflows.
 
-This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds eight groups of extensions:
+This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds ten groups of extensions:
 
 1. **Compact K=V Global KV Cache for Gemma 4 & Gemma 4 Assistant**
 2. **Independent SWA KV Cache Quantization Types (`-ctks` / `-ctvs`) & Quantized KV Rotation Defaults**
@@ -12,6 +12,8 @@ This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds
 6. **Gemma 4 Graph & MoE Cache (`--moe-cache-mib`) Optimizations**
 7. **Parallel Multi-Branch Layer Execution (`--parallel-layers`) for Gemma 4**
 8. **Sparse DoLa (Decoding by Contrasting Layers, `--dola-layers`) for Gemma 4**
+9. **Anti-Redundancy & Adaptive-K MoE Routing (`--moe-diversity`, `--moe-adaptive-k`, `--moe-adaptive-p`)**
+10. **Entropy-Gated MTP Lookahead Mini-Beam (`--mtp-beam-width`)**
 
 ---
 
@@ -163,6 +165,43 @@ Contrasts final-layer logits against dynamically selected premature layers insid
 
 ---
 
+## 9. Anti-Redundancy & Adaptive-K MoE Routing
+
+Extends `llm_graph_context::build_moe_ffn()` for any MoE architecture to reduce redundant expert selection and adapt active expert count per token based on router probability mass, fully in-graph with zero CUDA-graph breaks.
+
+- **Anti-redundancy router selection (`--moe-diversity`):**
+  - Lazily precomputes each layer's `[n_expert, n_expert]` positive router-weight cosine similarity matrix (`S[i, j] = lambda * max(0, cos(r_i, r_j))`, diagonal `1e6`) when `moe_diversity > 0`.
+  - Runs greedy MMR selection on normalized router probabilities (always preserving the top-1 expert, penalizing redundant neighbors for slots `2..K`), then weights the chosen experts using their true unpenalized softmax probabilities.
+- **Adaptive-K routing (`--moe-adaptive-k`, `--moe-adaptive-p`):**
+  - `--moe-adaptive-k N` overrides the maximum active experts per layer (e.g. `10` or `12` on Gemma 4's 128-expert MoE, with matching `llama_moe_cache` buffer sizing).
+  - `--moe-adaptive-p F` applies a strictly lower-triangular prefix-sum mask (`ggml_mul_mat` + `ggml_step`) that always keeps at least `K_min = min(4, K_max)` experts and zeroes excess tail experts once cumulative router mass reaches `F`, renormalizing the active subset.
+- **New CLI options & environment variables:**
+  - `--moe-diversity F` (`LLAMA_ARG_MOE_DIVERSITY`) - anti-redundancy penalty `lambda >= 0.0` (default: `0.0`).
+  - `--moe-adaptive-k N` (`LLAMA_ARG_MOE_ADAPTIVE_K`) - max active experts per layer, `0` = model default, `1..32` (default: `0`).
+  - `--moe-adaptive-p F` (`LLAMA_ARG_MOE_ADAPTIVE_P`) - cumulative probability mass threshold in `[0.0, 1.0)` (default: `0.0`).
+- **New C API (`include/llama.h`):**
+  - `llama_context_params::{moe_diversity, moe_adaptive_k, moe_adaptive_p}`
+- **Modified files:** `include/llama.h`, `src/llama-cparams.h`, `src/llama-context.h`, `src/llama-context.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, `common/common.h`, `common/common.cpp`, `common/arg.cpp`.
+
+---
+
+## 10. Entropy-Gated MTP Lookahead Mini-Beam (`--mtp-beam-width`)
+
+Extends `llama-speculative-simple` (`--spec-type draft-mtp`) so easy, low-entropy tokens decode at full MTP speculative speed while high-entropy fork tokens trigger a target-verified lookahead mini-beam using the MTP assistant model.
+
+- **How it works (`examples/speculative-simple/speculative-simple.cpp`):**
+  - Computes next-token Shannon entropy `H` and top-W plausible candidate tokens (`p >= mtp_beam_min_p * p_max`) from target logits.
+  - When `H < mtp_beam_entropy` or fewer than 2 candidates qualify, runs standard fast MTP draft acceptance with zero overhead.
+  - At high-entropy forks (`H >= mtp_beam_entropy`), snapshots the target's `h_nextn` hidden state, trims the KV cache to `pos_fork`, uses the MTP assistant (`ctx_dft`) to draft `D` continuation tokens for each competing branch, scores all `W` full `[candidate, continuation...]` paths with the real target model, rolls back temporary KV entries, and commits the highest mean log-probability branch.
+- **New CLI options & environment variables:**
+  - `--mtp-beam-width N` (`LLAMA_ARG_MTP_BEAM_WIDTH`) - beam width `1` = disabled, `2..4` = active (default: `1`).
+  - `--mtp-beam-depth N` (`LLAMA_ARG_MTP_BEAM_DEPTH`) - MTP lookahead continuation tokens per branch, `1..4` (default: `2`).
+  - `--mtp-beam-entropy F` (`LLAMA_ARG_MTP_BEAM_ENTROPY`) - minimum Shannon entropy in nats to trigger beam (default: `0.75`).
+  - `--mtp-beam-min-p F` (`LLAMA_ARG_MTP_BEAM_MIN_P`) - minimum candidate probability relative to top-1 prob (default: `0.15`).
+- **Modified files:** `common/common.h`, `common/arg.cpp`, `examples/speculative-simple/speculative-simple.cpp`.
+
+---
+
 ## Summary of New CLI Flags & C APIs
 
 | Area | New CLI Flags / Env Vars | New Public C API Symbols (`include/llama.h`) |
@@ -175,3 +214,5 @@ Contrasts final-layer logits against dynamically selected premature layers insid
 | Gemma 4 & MoE Cache | Automatic with `-cmoe` / `--moe-cache-mib` | *(internal graph & MoE cache scheduler optimizations)* |
 | Parallel Multi-Branch | `--parallel-layers`, `--parallel-branches`, `--parallel-repeats`, `--parallel-seed`, `--parallel-noise-scale`, `--parallel-noise-dynamic`, `--parallel-anchor-weight`, `--parallel-repeat-alpha`, `--parallel-cvec` | `llama_context_params::parallel_*`, `llama_set_parallel_branch_cvec` |
 | Sparse DoLa | `--dola-layers`, `--dola-alpha`, `--dola-min-p`, `--dola-top-k` | `llama_context_params::dola_*` |
+| MoE Diversity & Adaptive-K | `--moe-diversity`, `--moe-adaptive-k`, `--moe-adaptive-p` | `llama_context_params::{moe_diversity, moe_adaptive_k, moe_adaptive_p}` |
+| MTP Lookahead Mini-Beam | `--mtp-beam-width`, `--mtp-beam-depth`, `--mtp-beam-entropy`, `--mtp-beam-min-p` | *(CLI / `common_params` in `llama-speculative-simple`)* |

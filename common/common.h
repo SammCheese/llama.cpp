@@ -641,6 +641,15 @@ struct common_params {
     float    dola_alpha             = 0.5f;  // DoLa contrast strength (0.0 = identity)
     float    dola_min_p             = 0.1f;  // DoLa adaptive plausibility threshold relative to max probability
 
+    float    moe_diversity          = 0.0f;  // anti-redundancy MoE router penalty lambda >= 0.0 (0.0 = disabled)
+    int32_t  moe_adaptive_k         = 0;     // override max active MoE experts per layer (0 = model default, 1..32)
+    float    moe_adaptive_p         = 0.0f;  // cumulative router mass threshold in (0, 1) to prune excess tail experts (0.0 = disabled)
+
+    int32_t  mtp_beam_width         = 1;     // entropy-gated MTP lookahead beam width (1 = disabled, 2..4 = active)
+    int32_t  mtp_beam_depth         = 2;     // MTP lookahead continuation tokens per candidate branch (1..4)
+    float    mtp_beam_entropy       = 0.75f; // minimum next-token Shannon entropy (nats) to trigger lookahead beam
+    float    mtp_beam_min_p         = 0.15f; // minimum candidate prob relative to top-1 prob to include in beam
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)

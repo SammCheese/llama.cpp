@@ -886,6 +886,8 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
     const std::vector<std::vector<float>> * parallel_branch_cvecs = nullptr;
+    const std::vector<ggml_tensor *>      * moe_router_sim        = nullptr;
+    ggml_tensor                           * moe_cumsum_mat        = nullptr;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -992,6 +994,9 @@ struct llm_graph_params {
             cparams.dola_layer_start        == other.cparams.dola_layer_start        &&
             cparams.dola_layer_end          == other.cparams.dola_layer_end          &&
             cparams.dola_top_k              == other.cparams.dola_top_k              &&
+            cparams.moe_diversity           == other.cparams.moe_diversity           &&
+            cparams.moe_adaptive_k          == other.cparams.moe_adaptive_k          &&
+            cparams.moe_adaptive_p          == other.cparams.moe_adaptive_p          &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1173,6 +1178,8 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
     const std::vector<std::vector<float>> * parallel_branch_cvecs = nullptr;
+    const std::vector<ggml_tensor *>      * moe_router_sim        = nullptr;
+    ggml_tensor                           * moe_cumsum_mat        = nullptr;
 
     const llama_hadamard * hdmd;
 

@@ -426,6 +426,10 @@ extern "C" {
         float    dola_alpha;             // contrastive decoding strength (0.0 = identity, typical 0.3..0.8)
         float    dola_min_p;             // adaptive plausibility threshold relative to max probability (default: 0.1)
 
+        float    moe_diversity;          // anti-redundancy MoE router penalty lambda >= 0.0 (0.0 = disabled, typical 0.15..0.40)
+        int32_t  moe_adaptive_k;         // override max active MoE experts per layer (0 = model default, 1..32)
+        float    moe_adaptive_p;         // cumulative router mass threshold in (0, 1) to prune excess tail experts (0.0 = disabled)
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

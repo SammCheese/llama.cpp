@@ -1817,6 +1817,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.dola_alpha             = params.dola_alpha;
     cparams.dola_min_p             = params.dola_min_p;
 
+    cparams.moe_diversity          = params.moe_diversity;
+    cparams.moe_adaptive_k         = params.moe_adaptive_k;
+    cparams.moe_adaptive_p         = params.moe_adaptive_p;
+
     return cparams;
 }
 

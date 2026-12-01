@@ -352,6 +352,12 @@ private:
     llama_adapter_loras_ptr loras;
     std::vector<std::vector<float>> parallel_branch_cvecs;
 
+    // optional auxiliary device tensors for MoE diversity / adaptive-K routing
+    std::vector<ggml_context_ptr>        moe_aux_ctxs;
+    std::vector<ggml_backend_buffer_ptr> moe_aux_bufs;
+    std::vector<ggml_tensor *>           moe_router_sim;
+    ggml_tensor *                        moe_cumsum_mat = nullptr;
+
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;

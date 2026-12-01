@@ -3204,6 +3204,80 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DOLA_TOP_K"));
     add_opt(common_arg(
+        {"--moe-diversity"}, "F",
+        string_format("anti-redundancy MoE router penalty lambda >= 0.0 (default: %.2f; 0.0 = disabled)", params.moe_diversity),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f) {
+                throw std::invalid_argument("moe-diversity must be >= 0.0");
+            }
+            params.moe_diversity = v;
+        }
+    ).set_env("LLAMA_ARG_MOE_DIVERSITY"));
+    add_opt(common_arg(
+        {"--moe-adaptive-k"}, "N",
+        string_format("override max active MoE experts per layer, 0 = model default, 1..32 (default: %d)", params.moe_adaptive_k),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 32) {
+                throw std::invalid_argument("moe-adaptive-k must be between 0 and 32");
+            }
+            params.moe_adaptive_k = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_ADAPTIVE_K"));
+    add_opt(common_arg(
+        {"--moe-adaptive-p"}, "F",
+        string_format("cumulative MoE router probability threshold in [0.0, 1.0) to prune tail experts (default: %.2f; 0.0 = disabled)", params.moe_adaptive_p),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v >= 1.0f) {
+                throw std::invalid_argument("moe-adaptive-p must be in [0.0, 1.0)");
+            }
+            params.moe_adaptive_p = v;
+        }
+    ).set_env("LLAMA_ARG_MOE_ADAPTIVE_P"));
+    add_opt(common_arg(
+        {"--mtp-beam-width"}, "N",
+        string_format("entropy-gated MTP lookahead beam width, 1 = disabled, 2..4 = active (default: %d)", params.mtp_beam_width),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 4) {
+                throw std::invalid_argument("mtp-beam-width must be between 1 and 4");
+            }
+            params.mtp_beam_width = value;
+        }
+    ).set_env("LLAMA_ARG_MTP_BEAM_WIDTH"));
+    add_opt(common_arg(
+        {"--mtp-beam-depth"}, "N",
+        string_format("MTP lookahead continuation tokens drafted per candidate branch, 1..4 (default: %d)", params.mtp_beam_depth),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 4) {
+                throw std::invalid_argument("mtp-beam-depth must be between 1 and 4");
+            }
+            params.mtp_beam_depth = value;
+        }
+    ).set_env("LLAMA_ARG_MTP_BEAM_DEPTH"));
+    add_opt(common_arg(
+        {"--mtp-beam-entropy"}, "F",
+        string_format("minimum next-token Shannon entropy (nats) to trigger MTP lookahead beam (default: %.2f)", params.mtp_beam_entropy),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f) {
+                throw std::invalid_argument("mtp-beam-entropy must be >= 0.0");
+            }
+            params.mtp_beam_entropy = v;
+        }
+    ).set_env("LLAMA_ARG_MTP_BEAM_ENTROPY"));
+    add_opt(common_arg(
+        {"--mtp-beam-min-p"}, "F",
+        string_format("minimum candidate prob relative to top-1 prob to include in MTP lookahead beam (default: %.2f)", params.mtp_beam_min_p),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("mtp-beam-min-p must be in [0.0, 1.0]");
+            }
+            params.mtp_beam_min_p = v;
+        }
+    ).set_env("LLAMA_ARG_MTP_BEAM_MIN_P"));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

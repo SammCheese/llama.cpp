@@ -1759,6 +1759,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     parallel_branch_cvecs (params.parallel_branch_cvecs),
+    moe_router_sim   (params.moe_router_sim),
+    moe_cumsum_mat   (params.moe_cumsum_mat),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2481,11 +2483,40 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
+    // optional adaptive-K override (clamped to valid expert count and LLAMA_MAX_EXPERTS)
+    if (selected_experts_in == nullptr && cparams.moe_adaptive_k > 0) {
+        n_expert_used = std::min<int64_t>(std::min<int64_t>(n_expert, LLAMA_MAX_EXPERTS), cparams.moe_adaptive_k);
+    }
+
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        ggml_tensor * sim_il = (cparams.moe_diversity > 0.0f && moe_router_sim != nullptr &&
+                il >= 0 && (size_t) il < moe_router_sim->size()) ? (*moe_router_sim)[il] : nullptr;
+
+        if (sim_il != nullptr && sim_il->ne[0] == n_expert && sim_il->ne[1] == n_expert && n_expert_used > 1) {
+            // greedy MMR selection: penalize experts redundant with already-picked experts
+            ggml_tensor * max_p = ggml_pool_1d(ctx0, selection_probs, GGML_OP_POOL_MAX, n_expert, n_expert, 0);
+            ggml_tensor * scores = ggml_div(ctx0, selection_probs, ggml_clamp(ctx0, max_p, 1e-6f, 1e30f));
+
+            ggml_tensor * picked = nullptr;
+            for (int64_t k = 0; k < n_expert_used; ++k) {
+                ggml_tensor * idx_k = ggml_argsort_top_k(ctx0, scores, 1); // [1, n_tokens]
+                if (!ggml_is_contiguous(idx_k)) {
+                    idx_k = ggml_cont(ctx0, idx_k);
+                }
+                picked = (picked == nullptr) ? idx_k : ggml_concat(ctx0, picked, idx_k, 0);
+                if (k + 1 < n_expert_used) {
+                    ggml_tensor * idx_1d = ggml_reshape_1d(ctx0, idx_k, n_tokens);
+                    ggml_tensor * pen_k  = ggml_get_rows(ctx0, sim_il, idx_1d); // [n_expert, n_tokens]
+                    scores = ggml_sub(ctx0, scores, pen_k);
+                }
+            }
+            selected_experts = picked;
+        } else {
+            selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+            cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        }
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
@@ -2507,6 +2538,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
         cb(weights, "ffn_moe_weights_softmax", il);
+    }
+
+    if (cparams.moe_adaptive_p > 0.0f && cparams.moe_adaptive_p < 1.0f &&
+            moe_cumsum_mat != nullptr && moe_cumsum_mat->ne[0] == n_expert_used && moe_cumsum_mat->ne[1] == n_expert_used) {
+        // prune excess tail experts once cumulative router mass reaches moe_adaptive_p (keeps >= K_min experts)
+        ggml_tensor * w2 = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+        ggml_tensor * w_tot = ggml_sum_rows(ctx0, w2); // [1, n_tokens]
+        ggml_tensor * thresh = ggml_scale(ctx0, w_tot, cparams.moe_adaptive_p); // [1, n_tokens]
+        ggml_tensor * cum_before = ggml_mul_mat(ctx0, moe_cumsum_mat, w2); // [n_expert_used, n_tokens]
+        ggml_tensor * mask = ggml_step(ctx0, ggml_scale(ctx0, ggml_sub(ctx0, cum_before, thresh), -1.0f));
+        weights = ggml_reshape_3d(ctx0, ggml_mul(ctx0, w2, mask), 1, n_expert_used, n_tokens);
     }
 
     if (norm_w) {
@@ -2754,7 +2796,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    const uint32_t n_expert_used_il = (selected_experts_in == nullptr && cparams.moe_adaptive_k > 0)
+        ? (uint32_t) n_expert_used
+        : hparams.n_expert_used(il);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 

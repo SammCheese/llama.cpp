@@ -7,12 +7,126 @@
 
 #include <algorithm>
 #include <clocale>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cinttypes>
 #include <string>
 #include <vector>
 #include <utility>
+
+namespace {
+
+struct beam_cand {
+    llama_token id    = 0;
+    float       logit = 0.0f;
+    float       log_p = 0.0f;
+    float       prob  = 0.0f;
+};
+
+static float analyze_logits_beam(
+        const float * logits,
+        int32_t       n_vocab,
+        int32_t       max_w,
+        float         min_p_rel,
+        std::vector<beam_cand> & out_cands) {
+    out_cands.clear();
+    float max_l = logits[0];
+    for (int32_t i = 1; i < n_vocab; ++i) {
+        if (logits[i] > max_l) {
+            max_l = logits[i];
+        }
+    }
+    double sum_exp = 0.0;
+    std::vector<std::pair<float, llama_token>> near_top;
+    near_top.reserve(64);
+    const float cut_sum = max_l - 16.0f;
+    const float cut_top = max_l - 12.0f;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (v >= cut_sum) {
+            sum_exp += std::exp((double) (v - max_l));
+            if (v >= cut_top) {
+                near_top.push_back({ v, (llama_token) i });
+            }
+        }
+    }
+    const float lse = max_l + (float) std::log(std::max(sum_exp, 1e-30));
+    std::sort(near_top.begin(), near_top.end(), [](const auto & a, const auto & b) {
+        return a.first > b.first;
+    });
+
+    double entropy = 0.0;
+    const size_t n_ent = std::min<size_t>(near_top.size(), 64);
+    for (size_t i = 0; i < n_ent; ++i) {
+        const double lp = (double) (near_top[i].first - lse);
+        const double p  = std::exp(lp);
+        if (p > 1e-12) {
+            entropy -= p * lp;
+        }
+    }
+
+    if (!near_top.empty()) {
+        const float p0 = std::exp(near_top[0].first - lse);
+        const float thresh = min_p_rel * p0;
+        for (size_t i = 0; i < near_top.size() && (int32_t) out_cands.size() < max_w; ++i) {
+            const float lp = near_top[i].first - lse;
+            const float p  = std::exp(lp);
+            if (i == 0 || p >= thresh) {
+                out_cands.push_back({ near_top[i].second, near_top[i].first, lp, p });
+            }
+        }
+    }
+    return (float) entropy;
+}
+
+static float exact_log_prob(const float * logits, int32_t n_vocab, llama_token tok) {
+    float max_l = logits[0];
+    for (int32_t i = 1; i < n_vocab; ++i) {
+        if (logits[i] > max_l) {
+            max_l = logits[i];
+        }
+    }
+    double sum_exp = 0.0;
+    const float cut = max_l - 16.0f;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        if (logits[i] >= cut) {
+            sum_exp += std::exp((double) (logits[i] - max_l));
+        }
+    }
+    return logits[tok] - (max_l + (float) std::log(std::max(sum_exp, 1e-30)));
+}
+
+static llama_token argmax_token(const float * logits, int32_t n_vocab) {
+    int32_t best = 0;
+    float best_v = logits[0];
+    for (int32_t i = 1; i < n_vocab; ++i) {
+        if (logits[i] > best_v) {
+            best_v = logits[i];
+            best   = i;
+        }
+    }
+    return (llama_token) best;
+}
+
+static llama_token best_draft_token(llama_context * ctx_dft, int32_t row, int32_t n_vocab) {
+    const uint32_t n_cand = llama_get_sampled_candidates_count_ith(ctx_dft, row);
+    const uint32_t n_lgt  = llama_get_sampled_logits_count_ith(ctx_dft, row);
+    if (n_cand > 0 && n_lgt == n_cand) {
+        const llama_token * cands = llama_get_sampled_candidates_ith(ctx_dft, row);
+        const float       * lgts  = llama_get_sampled_logits_ith(ctx_dft, row);
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < n_cand; ++i) {
+            if (lgts[i] > lgts[best]) {
+                best = i;
+            }
+        }
+        return cands[best];
+    }
+    return argmax_token(llama_get_logits_ith(ctx_dft, row), n_vocab);
+}
+
+} // namespace
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
@@ -32,8 +146,11 @@ int main(int argc, char ** argv) {
 
     const auto output_limits = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
-    params.n_outputs_max = output_limits.total;
-    params.n_outputs_max_per_seq = output_limits.per_seq;
+    const int32_t beam_min_out = params.mtp_beam_width > 1
+        ? std::max<int32_t>(params.mtp_beam_width, params.mtp_beam_depth + 1)
+        : 0;
+    params.n_outputs_max         = std::max<int32_t>(output_limits.total,   beam_min_out);
+    params.n_outputs_max_per_seq = std::max<int32_t>(output_limits.per_seq, beam_min_out);
 
     // init llama.cpp
     llama_backend_init();
@@ -95,9 +212,20 @@ int main(int argc, char ** argv) {
         LOG("%s", common_token_to_piece(ctx_tgt, id).c_str());
     }
 
-    int n_predict = 0;
-    int n_drafted = 0;
-    int n_accept  = 0;
+    int n_predict        = 0;
+    int n_drafted        = 0;
+    int n_accept         = 0;
+    int n_beam_triggers  = 0;
+    int n_beam_overrides = 0;
+
+    const bool use_mtp_beam = params.mtp_beam_width >= 2 && ctx_dft != nullptr && !use_ckpt_tgt;
+    const int32_t n_vocab_tgt = llama_vocab_n_tokens(vocab);
+    const int32_t n_embd_tgt  = llama_model_n_embd_out(model_tgt);
+    common_batch batch_beam_dft;
+    if (use_mtp_beam) {
+        batch_beam_dft = common_batch(ctx_dft);
+    }
+    common_batch batch_beam_tgt(ctx_tgt);
 
     // used to determine end of generation
     bool has_eos = false;
@@ -224,6 +352,7 @@ int main(int argc, char ** argv) {
         }
 
         // always have a token to evaluate from before - id_last
+        const int pos_base = n_past;
         batch_tgt.clear();
         batch_tgt.add(id_last, n_past++, seq_id, true);
 
@@ -259,7 +388,115 @@ int main(int argc, char ** argv) {
         // available logits from the batch and sample the next token until we run out of logits or the sampler
         // disagrees with the draft
         //
-        auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+        llama_tokens ids;
+        if (!use_mtp_beam) {
+            ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+        } else {
+            // entropy-gated MTP lookahead mini-beam: run normal fast acceptance on low-entropy tokens,
+            // and expand top-W candidates with MTP + target verification on high-entropy fork tokens
+            std::vector<beam_cand> cands;
+            const int32_t n_steps = (int32_t) draft.size() + 1;
+
+            for (int32_t m = 0; m < n_steps; ++m) {
+                const float * logits_m = llama_get_logits_ith(ctx_tgt, m);
+                const float ent = analyze_logits_beam(logits_m, n_vocab_tgt, params.mtp_beam_width, params.mtp_beam_min_p, cands);
+
+                const int32_t pos_fork = pos_base + m;
+                const bool room_for_beam = pos_fork + 1 + params.mtp_beam_depth < (int32_t) llama_n_ctx(ctx_tgt);
+                const float * h_fork_ptr = llama_get_embeddings_nextn_ith(ctx_tgt, m);
+
+                if (ent >= params.mtp_beam_entropy && cands.size() >= 2 && room_for_beam && h_fork_ptr != nullptr) {
+                    n_beam_triggers++;
+                    std::vector<float> h_fork(h_fork_ptr, h_fork_ptr + n_embd_tgt);
+
+                    // trim KV cache back to pos_fork so MTP and target verification attend only to the committed prefix
+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, pos_fork + 1, -1);
+
+                    const int32_t w_act = (int32_t) cands.size();
+                    const int32_t depth = params.mtp_beam_depth;
+                    std::vector<llama_tokens> cont(w_act);
+                    std::vector<std::vector<float>> h_cur(w_act, h_fork);
+                    std::vector<bool> alive(w_act, true);
+                    for (int32_t w = 0; w < w_act; ++w) {
+                        if (llama_vocab_is_eog(vocab, cands[w].id)) {
+                            alive[w] = false;
+                        }
+                    }
+
+                    // draft D continuation tokens for each candidate branch via MTP (1-token calls reuse ctx_dft's graph)
+                    for (int32_t w = 0; w < w_act; ++w) {
+                        if (!alive[w]) {
+                            continue;
+                        }
+                        for (int32_t d = 0; d < depth && alive[w]; ++d) {
+                            batch_beam_dft.clear();
+                            const llama_token tok = (d == 0) ? cands[w].id : cont[w].back();
+                            const int32_t idx = batch_beam_dft.add(tok, pos_fork + 1, seq_id, true);
+                            batch_beam_dft.set_embd_state(idx, { h_cur[w].data(), 1, (size_t) n_embd_tgt });
+                            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_beam_dft.get()) != 0) {
+                                alive[w] = false;
+                                break;
+                            }
+                            const llama_token next_tok = best_draft_token(ctx_dft, 0, n_vocab_tgt);
+                            cont[w].push_back(next_tok);
+                            if (llama_vocab_is_eog(vocab, next_tok)) {
+                                alive[w] = false;
+                            } else if (d + 1 < depth) {
+                                const float * hn = llama_get_embeddings_nextn_ith(ctx_dft, 0);
+                                if (hn) {
+                                    h_cur[w].assign(hn, hn + n_embd_tgt);
+                                } else {
+                                    alive[w] = false;
+                                }
+                            }
+                        }
+                    }
+
+                    // score every branch with the real target model and pick the highest mean log-prob path
+                    int32_t best_w = 0;
+                    float best_score = -1e30f;
+                    for (int32_t w = 0; w < w_act; ++w) {
+                        double total_lp = cands[w].log_p;
+                        int32_t n_toks_scored = 1;
+                        if (!cont[w].empty()) {
+                            batch_beam_tgt.clear();
+                            batch_beam_tgt.add(cands[w].id, pos_fork + 1, seq_id, true);
+                            for (size_t t = 0; t + 1 < cont[w].size(); ++t) {
+                                batch_beam_tgt.add(cont[w][t], pos_fork + 2 + (int32_t) t, seq_id, true);
+                            }
+                            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_beam_tgt.get()) == 0) {
+                                for (size_t t = 0; t < cont[w].size(); ++t) {
+                                    const float * vl = llama_get_logits_ith(ctx_tgt, (int32_t) t);
+                                    total_lp += exact_log_prob(vl, n_vocab_tgt, cont[w][t]);
+                                    n_toks_scored++;
+                                }
+                            }
+                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, pos_fork + 1, -1);
+                        }
+                        const float score = (float) (total_lp / (double) n_toks_scored);
+                        if (score > best_score) {
+                            best_score = score;
+                            best_w     = w;
+                        }
+                    }
+
+                    if (best_w != 0) {
+                        n_beam_overrides++;
+                    }
+                    const llama_token win_id = cands[best_w].id;
+                    common_sampler_accept(smpl.get(), win_id, true);
+                    ids.push_back(win_id);
+                    break;
+                }
+
+                const llama_token id = common_sampler_sample(smpl.get(), ctx_tgt, m);
+                common_sampler_accept(smpl.get(), id, true);
+                ids.push_back(id);
+                if (m == (int32_t) draft.size() || id != draft[m]) {
+                    break;
+                }
+            }
+        }
 
         //LOG_DBG("ids: %s\n", string_from(ctx_tgt, ids).c_str());
 
@@ -359,7 +596,13 @@ int main(int argc, char ** argv) {
     LOG_INF("n_predict = %d\n", n_predict);
     LOG_INF("n_drafted = %d\n", n_drafted);
     LOG_INF("n_accept  = %d\n", n_accept);
-    LOG_INF("accept    = %.3f%%\n", 100.0f * n_accept / n_drafted);
+    LOG_INF("accept    = %.3f%%\n", n_drafted > 0 ? 100.0f * n_accept / n_drafted : 0.0f);
+    if (use_mtp_beam) {
+        LOG_INF("mtp_beam  = width=%d depth=%d entropy=%.2f | triggers=%d overrides=%d (%.1f%%)\n",
+                params.mtp_beam_width, params.mtp_beam_depth, params.mtp_beam_entropy,
+                n_beam_triggers, n_beam_overrides,
+                n_beam_triggers > 0 ? 100.0f * n_beam_overrides / n_beam_triggers : 0.0f);
+    }
 
     LOG_INF("\n");
     LOG_INF("draft:\n\n");

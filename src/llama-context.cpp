@@ -372,6 +372,10 @@ llama_context::llama_context(
     cparams.dola_alpha             = params.dola_alpha;
     cparams.dola_min_p             = params.dola_min_p;
 
+    cparams.moe_diversity          = params.moe_diversity;
+    cparams.moe_adaptive_k         = params.moe_adaptive_k;
+    cparams.moe_adaptive_p         = params.moe_adaptive_p;
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -612,7 +616,149 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            const int32_t max_k = cparams.moe_adaptive_k > 0
+                ? std::min<int32_t>((int32_t) std::min<uint32_t>(hparams.n_expert, LLAMA_MAX_EXPERTS), cparams.moe_adaptive_k)
+                : 0;
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, max_k);
+        }
+
+        // build optional MoE diversity similarity matrices and adaptive-K prefix-sum matrix
+        if ((cparams.moe_diversity > 0.0f || (cparams.moe_adaptive_p > 0.0f && cparams.moe_adaptive_p < 1.0f)) && hparams.n_expert > 1) {
+            std::map<ggml_backend_buffer_type_t, ggml_context *> aux_ctx_map;
+            auto get_aux_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+                auto it = aux_ctx_map.find(buft);
+                if (it != aux_ctx_map.end()) {
+                    return it->second;
+                }
+                ggml_init_params p = {
+                    /*.mem_size   =*/ (hparams.n_layer_all + 2) * ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context * c = ggml_init(p);
+                GGML_ASSERT(c != nullptr);
+                moe_aux_ctxs.emplace_back(c);
+                aux_ctx_map[buft] = c;
+                return c;
+            };
+
+            ggml_backend_buffer_type_t first_router_buft = backend_buft.empty() ? ggml_backend_cpu_buffer_type() : backend_buft[0];
+
+            if (cparams.moe_diversity > 0.0f) {
+                moe_router_sim.assign(model.layers.size(), nullptr);
+                for (size_t il = 0; il < model.layers.size(); ++il) {
+                    ggml_tensor * w = model.layers[il].ffn_gate_inp;
+                    if (w == nullptr || w->ne[1] != (int64_t) hparams.n_expert) {
+                        continue;
+                    }
+                    ggml_backend_buffer_type_t buft = w->buffer ? ggml_backend_buffer_get_type(w->buffer) : first_router_buft;
+                    first_router_buft = buft;
+                    ggml_context * c = get_aux_ctx(buft);
+                    ggml_tensor * sim = ggml_new_tensor_2d(c, GGML_TYPE_F32, hparams.n_expert, hparams.n_expert);
+                    ggml_format_name(sim, "moe_router_sim_%zu", il);
+                    moe_router_sim[il] = sim;
+                }
+            }
+
+            const int64_t k_eff = cparams.moe_adaptive_k > 0
+                ? std::min<int64_t>(std::min<int64_t>(hparams.n_expert, LLAMA_MAX_EXPERTS), cparams.moe_adaptive_k)
+                : (int64_t) hparams.n_expert_used_max();
+            if (cparams.moe_adaptive_p > 0.0f && cparams.moe_adaptive_p < 1.0f && k_eff > 1) {
+                for (const auto & layer : model.layers) {
+                    if (layer.ffn_gate_inp && layer.ffn_gate_inp->buffer) {
+                        first_router_buft = ggml_backend_buffer_get_type(layer.ffn_gate_inp->buffer);
+                        break;
+                    }
+                }
+                ggml_context * c = get_aux_ctx(first_router_buft);
+                moe_cumsum_mat = ggml_new_tensor_2d(c, GGML_TYPE_F32, k_eff, k_eff);
+                ggml_set_name(moe_cumsum_mat, "moe_cumsum_mat");
+            }
+
+            for (auto & [buft, c] : aux_ctx_map) {
+                if (model.no_alloc()) {
+                    continue;
+                }
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(c, buft);
+                if (!buf) {
+                    throw std::runtime_error("failed to allocate MoE routing auxiliary buffer");
+                }
+                ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                moe_aux_bufs.emplace_back(buf);
+            }
+
+            if (!model.no_alloc()) {
+                if (cparams.moe_diversity > 0.0f) {
+                    const int64_t n_exp = hparams.n_expert;
+                    std::vector<float> sim_data((size_t) n_exp * n_exp);
+                    for (size_t il = 0; il < model.layers.size(); ++il) {
+                        ggml_tensor * sim = moe_router_sim[il];
+                        ggml_tensor * w   = model.layers[il].ffn_gate_inp;
+                        if (sim == nullptr || w == nullptr || w->data == nullptr) {
+                            continue;
+                        }
+                        const int64_t ne0 = w->ne[0];
+                        std::vector<float> wf((size_t) ne0 * n_exp);
+                        if (w->type == GGML_TYPE_F32) {
+                            ggml_backend_tensor_get(w, wf.data(), 0, wf.size() * sizeof(float));
+                        } else {
+                            std::vector<uint8_t> raw(ggml_nbytes(w));
+                            ggml_backend_tensor_get(w, raw.data(), 0, raw.size());
+                            const auto * traits = ggml_get_type_traits(w->type);
+                            GGML_ASSERT(traits->to_float != nullptr);
+                            const size_t row_bytes = ggml_row_size(w->type, ne0);
+                            for (int64_t e = 0; e < n_exp; ++e) {
+                                traits->to_float(raw.data() + e * row_bytes, wf.data() + e * ne0, ne0);
+                            }
+                        }
+                        // normalize router columns and compute positive cosine similarity penalty matrix
+                        for (int64_t e = 0; e < n_exp; ++e) {
+                            float * row = wf.data() + e * ne0;
+                            double n2 = 0.0;
+                            for (int64_t j = 0; j < ne0; ++j) {
+                                n2 += (double) row[j] * row[j];
+                            }
+                            const float inv = n2 > 1e-12 ? (float) (1.0 / std::sqrt(n2)) : 0.0f;
+                            for (int64_t j = 0; j < ne0; ++j) {
+                                row[j] *= inv;
+                            }
+                        }
+                        const float lam = cparams.moe_diversity;
+                        for (int64_t i = 0; i < n_exp; ++i) {
+                            const float * ri = wf.data() + i * ne0;
+                            for (int64_t j = i; j < n_exp; ++j) {
+                                if (i == j) {
+                                    sim_data[(size_t) i * n_exp + j] = 1e6f;
+                                } else {
+                                    const float * rj = wf.data() + j * ne0;
+                                    double dot = 0.0;
+                                    for (int64_t d = 0; d < ne0; ++d) {
+                                        dot += (double) ri[d] * rj[d];
+                                    }
+                                    const float pen = dot > 0.0 ? (float) (lam * dot) : 0.0f;
+                                    sim_data[(size_t) i * n_exp + j] = pen;
+                                    sim_data[(size_t) j * n_exp + i] = pen;
+                                }
+                            }
+                        }
+                        ggml_backend_tensor_set(sim, sim_data.data(), 0, sim_data.size() * sizeof(float));
+                    }
+                    LLAMA_LOG_INFO("%s: initialized MoE diversity router similarity matrices (lambda = %.3f)\n", __func__, cparams.moe_diversity);
+                }
+
+                if (moe_cumsum_mat != nullptr) {
+                    const int64_t k_min = std::min<int64_t>(4, k_eff);
+                    std::vector<float> mat((size_t) k_eff * k_eff, 0.0f);
+                    for (int64_t m = k_min; m < k_eff; ++m) {
+                        for (int64_t k = 0; k < m; ++k) {
+                            mat[(size_t) m * k_eff + k] = 1.0f;
+                        }
+                    }
+                    ggml_backend_tensor_set(moe_cumsum_mat, mat.data(), 0, mat.size() * sizeof(float));
+                    LLAMA_LOG_INFO("%s: initialized MoE adaptive-K cumsum mask (k_min=%lld, k_max=%lld, p=%.3f)\n",
+                            __func__, (long long) k_min, (long long) k_eff, cparams.moe_adaptive_p);
+                }
+            }
         }
 
         sched_reserve();
@@ -3115,6 +3261,14 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 64u;
     }
 
+    if (cparams.moe_diversity > 0.0f || cparams.moe_adaptive_k > 0 || cparams.moe_adaptive_p > 0.0f) {
+        const uint32_t k_eff = (uint32_t) std::max<int32_t>((int32_t) model.hparams.n_expert_used_max(), cparams.moe_adaptive_k);
+        const uint32_t per_layer = (cparams.moe_diversity > 0.0f ? (k_eff * 8u + 16u) : 0u) +
+                                   (cparams.moe_adaptive_p > 0.0f ? 16u : 0u) +
+                                   (k_eff > model.hparams.n_expert_used_max() ? (k_eff - model.hparams.n_expert_used_max()) * 4u : 0u);
+        res += model.hparams.n_layer_all * per_layer;
+    }
+
     if (cparams.training) {
         res *= 4;
     }
@@ -3267,6 +3421,8 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.parallel_branch_cvecs =*/ &parallel_branch_cvecs,
+        /*.moe_router_sim =*/ moe_router_sim.empty() ? nullptr : &moe_router_sim,
+        /*.moe_cumsum_mat =*/ moe_cumsum_mat,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -4645,6 +4801,9 @@ llama_context_params llama_context_default_params() {
         /*.dola_top_k                  =*/ 64,
         /*.dola_alpha                  =*/ 0.5f,
         /*.dola_min_p                  =*/ 0.1f,
+        /*.moe_diversity               =*/ 0.0f,
+        /*.moe_adaptive_k              =*/ 0,
+        /*.moe_adaptive_p              =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

@@ -4579,9 +4579,13 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
 
     inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
     inp_attn->self_v_rot = attn_ctx->get_base()->get_v_rot();
+    inp_attn->self_k_signs = attn_ctx->get_base()->get_k_signs();
+    inp_attn->self_v_signs = attn_ctx->get_base()->get_v_signs();
 
     inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
     inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
+    inp_attn->self_k_signs_swa = attn_ctx->get_swa()->get_k_signs();
+    inp_attn->self_v_signs_swa = attn_ctx->get_swa()->get_v_signs();
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -4616,9 +4620,13 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
     inp_attn->self_v_rot = attn_ctx->get_base()->get_v_rot();
+    inp_attn->self_k_signs = attn_ctx->get_base()->get_k_signs();
+    inp_attn->self_v_signs = attn_ctx->get_base()->get_v_signs();
 
     inp_attn->self_k_rot_swa = attn_ctx->get_swa()->get_k_rot();
     inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
+    inp_attn->self_k_signs_swa = attn_ctx->get_swa()->get_k_signs();
+    inp_attn->self_v_signs_swa = attn_ctx->get_swa()->get_v_signs();
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 

@@ -163,7 +163,7 @@ void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_sh
 
 // one block per (query, token): the dot products of the B stack rows and of cur with the query, the softmax over the
 // B + 1 rows and the weighted sum; the norm of cur is a scale of its dot product
-template <int block_size>
+template <int block_size, bool vec4>
 static __global__ void depth_mix_f32(
         const float * stack, const float * cur, const float * query, float * dst, const int n, const int B, const int Q,
         const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1, const int64_t query_s1,
@@ -191,17 +191,38 @@ static __global__ void depth_mix_f32(
 
     ggml_cuda_pdl_sync();
 
-    for (int i = tid; i < n; i += block_size) {
-        const float qi = qv[i];
+    if constexpr (vec4) {
+        const int n4 = n/4;
+        const int64_t st_s1_4 = stack_s1/4;
+        const float4 * qv4 = (const float4 *) qv;
+        const float4 * st4 = (const float4 *) st;
+        const float4 * xc4 = (const float4 *) xc;
+        for (int i = tid; i < n4; i += block_size) {
+            const float4 qi = qv4[i];
 #pragma unroll
-        for (int r = 0; r < MAX; ++r) {
-            if (r < B) {
-                acc[r] += st[r*stack_s1 + i]*qi;
+            for (int r = 0; r < MAX; ++r) {
+                if (r < B) {
+                    const float4 si = st4[r*st_s1_4 + i];
+                    acc[r] += si.x*qi.x + si.y*qi.y + si.z*qi.z + si.w*qi.w;
+                }
             }
+            const float4 xi = xc4[i];
+            acc[MAX]     += xi.x*qi.x + xi.y*qi.y + xi.z*qi.z + xi.w*qi.w;
+            acc[MAX + 1] += xi.x*xi.x + xi.y*xi.y + xi.z*xi.z + xi.w*xi.w;
         }
-        const float xi = xc[i];
-        acc[MAX]     += xi*qi;
-        acc[MAX + 1] += xi*xi;
+    } else {
+        for (int i = tid; i < n; i += block_size) {
+            const float qi = qv[i];
+#pragma unroll
+            for (int r = 0; r < MAX; ++r) {
+                if (r < B) {
+                    acc[r] += st[r*stack_s1 + i]*qi;
+                }
+            }
+            const float xi = xc[i];
+            acc[MAX]     += xi*qi;
+            acc[MAX + 1] += xi*xi;
+        }
     }
 
     __shared__ float s_acc[NW][MAX + 2];
@@ -255,16 +276,43 @@ static __global__ void depth_mix_f32(
     }
     p_cur *= inv*sc;
 
-    for (int i = tid; i < n; i += block_size) {
-        float o = 0.0f;
+    if constexpr (vec4) {
+        const int n4 = n/4;
+        const int64_t st_s1_4 = stack_s1/4;
+        const float4 * st4  = (const float4 *) st;
+        const float4 * xc4  = (const float4 *) xc;
+        float4       * dst4 = (float4 *) (dst + ((int64_t) t*Q + q)*n);
+        for (int i = tid; i < n4; i += block_size) {
+            float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-        for (int r = 0; r < MAX; ++r) {
-            if (r < B) {
-                o += acc[r]*st[r*stack_s1 + i];
+            for (int r = 0; r < MAX; ++r) {
+                if (r < B) {
+                    const float4 si = st4[r*st_s1_4 + i];
+                    o.x += acc[r]*si.x;
+                    o.y += acc[r]*si.y;
+                    o.z += acc[r]*si.z;
+                    o.w += acc[r]*si.w;
+                }
             }
+            const float4 xi = xc4[i];
+            o.x += p_cur*xi.x;
+            o.y += p_cur*xi.y;
+            o.z += p_cur*xi.z;
+            o.w += p_cur*xi.w;
+            dst4[i] = o;
         }
-        o += p_cur*xc[i];
-        dst[((int64_t) t*n + i)*Q + q] = o;
+    } else {
+        for (int i = tid; i < n; i += block_size) {
+            float o = 0.0f;
+#pragma unroll
+            for (int r = 0; r < MAX; ++r) {
+                if (r < B) {
+                    o += acc[r]*st[r*stack_s1 + i];
+                }
+            }
+            o += p_cur*xc[i];
+            dst[((int64_t) t*Q + q)*n + i] = o;
+        }
     }
 }
 
@@ -277,59 +325,174 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
     GGML_ASSERT(B >= 1 && B <= GGML_CUDA_DEPTH_MIX_MAX_ROWS);
     GGML_ASSERT(stack->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
-    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
+    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == n && dst->ne[1] == Q && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
+
+    const int64_t stack_s1 = stack->nb[1]/sizeof(float);
+    const int64_t stack_s2 = stack->nb[2]/sizeof(float);
+    const int64_t cur_s1   = cur->nb[2]/sizeof(float);
+    const int64_t query_s1 = query->nb[1]/sizeof(float);
+
+    const bool use_vec4 = (n % 4 == 0) && (stack_s1 % 4 == 0) &&
+        (T == 1 || (stack_s2 % 4 == 0 && cur_s1 % 4 == 0)) &&
+        (Q == 1 || query_s1 % 4 == 0) &&
+        (((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) & 15) == 0;
 
     const int  block_size = 256;
     const dim3 grid(Q, T, 1);
 
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(depth_mix_f32<block_size>, params,
-            (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
-            (int) n, (int) B, (int) Q,
-            (int64_t) (stack->nb[1]/sizeof(float)), (int64_t) (stack->nb[2]/sizeof(float)),
-            (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)),
-            norm_cur, eps, scale);
+    if (use_vec4) {
+        ggml_cuda_kernel_launch(depth_mix_f32<block_size, true>, params,
+                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
+                (int) n, (int) B, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale);
+    } else {
+        ggml_cuda_kernel_launch(depth_mix_f32<block_size, false>, params,
+                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
+                (int) n, (int) B, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale);
+    }
 }
 
-// one block per (rank row, token): the sums of squares of cur and msg and their dot products with the two halves of the row
-template <int block_size>
+// one block per (2 rank rows, token): halves cur/msg reads and RMS reductions, uses float4 when aligned
+template <int block_size, bool vec4>
 static __global__ void loop_ctrl_down_f32(
-        const float * cur, const float * msg, const float * w, float * gate, const int n,
+        const float * cur, const float * msg, const float * w, float * gate, const int n, const int rank,
         const int64_t cur_s1, const int64_t msg_s1, const int64_t w_s1, const int64_t gate_s1, const float eps) {
     ggml_cuda_pdl_lc();
-    const int r   = blockIdx.x;
-    const int t   = blockIdx.y;
-    const int tid = threadIdx.x;
+    const int r0     = blockIdx.x*2;
+    const bool has1  = r0 + 1 < rank;
+    const int t      = blockIdx.y;
+    const int tid    = threadIdx.x;
 
-    const float * xc = cur + t*cur_s1;
-    const float * xm = msg + t*msg_s1;
-    const float * wr = w   + r*w_s1;
+    const float * xc  = cur + t*cur_s1;
+    const float * xm  = msg + t*msg_s1;
+    const float * wr0 = w   + r0*w_s1;
+    const float * wr1 = has1 ? w + (r0 + 1)*w_s1 : nullptr;
 
     ggml_cuda_pdl_sync();
 
-    float2 ss = make_float2(0.0f, 0.0f);
-    float2 dd = make_float2(0.0f, 0.0f);
-    for (int i = tid; i < n; i += block_size) {
-        const float c = xc[i];
-        const float m = xm[i];
-        ss.x += c*c;
-        ss.y += m*m;
-        dd.x += wr[i]*c;
-        dd.y += wr[n + i]*m;
+    float2 ss  = make_float2(0.0f, 0.0f);
+    float2 dd0 = make_float2(0.0f, 0.0f);
+    float2 dd1 = make_float2(0.0f, 0.0f);
+
+    if constexpr (vec4) {
+        const int n4 = n/4;
+        const float4 * xc4  = (const float4 *) xc;
+        const float4 * xm4  = (const float4 *) xm;
+        const float4 * w0a4 = (const float4 *) wr0;
+        const float4 * w0b4 = (const float4 *) (wr0 + n);
+        const float4 * w1a4 = has1 ? (const float4 *) wr1       : nullptr;
+        const float4 * w1b4 = has1 ? (const float4 *) (wr1 + n) : nullptr;
+        for (int i = tid; i < n4; i += block_size) {
+            const float4 c  = xc4[i];
+            const float4 m  = xm4[i];
+            const float4 a0 = w0a4[i];
+            const float4 b0 = w0b4[i];
+            ss.x  += c.x*c.x + c.y*c.y + c.z*c.z + c.w*c.w;
+            ss.y  += m.x*m.x + m.y*m.y + m.z*m.z + m.w*m.w;
+            dd0.x += a0.x*c.x + a0.y*c.y + a0.z*c.z + a0.w*c.w;
+            dd0.y += b0.x*m.x + b0.y*m.y + b0.z*m.z + b0.w*m.w;
+            if (has1) {
+                const float4 a1 = w1a4[i];
+                const float4 b1 = w1b4[i];
+                dd1.x += a1.x*c.x + a1.y*c.y + a1.z*c.z + a1.w*c.w;
+                dd1.y += b1.x*m.x + b1.y*m.y + b1.z*m.z + b1.w*m.w;
+            }
+        }
+    } else {
+        for (int i = tid; i < n; i += block_size) {
+            const float c = xc[i];
+            const float m = xm[i];
+            ss.x  += c*c;
+            ss.y  += m*m;
+            dd0.x += wr0[i]*c;
+            dd0.y += wr0[n + i]*m;
+            if (has1) {
+                dd1.x += wr1[i]*c;
+                dd1.y += wr1[n + i]*m;
+            }
+        }
     }
 
     __shared__ float2 s_ss[32];
-    __shared__ float2 s_dd[32];
-    ss = block_reduce<block_reduce_method::SUM, block_size>(ss, s_ss);
-    dd = block_reduce<block_reduce_method::SUM, block_size>(dd, s_dd);
+    __shared__ float2 s_dd0[32];
+    __shared__ float2 s_dd1[32];
+    ss  = block_reduce<block_reduce_method::SUM, block_size>(ss, s_ss);
+    dd0 = block_reduce<block_reduce_method::SUM, block_size>(dd0, s_dd0);
+    if (has1) {
+        dd1 = block_reduce<block_reduce_method::SUM, block_size>(dd1, s_dd1);
+    }
 
     if (tid == 0) {
-        gate[t*gate_s1 + r] = rsqrtf(ss.x/n + eps)*dd.x + rsqrtf(ss.y/n + eps)*dd.y;
+        const float sc_c = rsqrtf(ss.x/n + eps);
+        const float sc_m = rsqrtf(ss.y/n + eps);
+        gate[t*gate_s1 + r0] = sc_c*dd0.x + sc_m*dd0.y;
+        if (has1) {
+            gate[t*gate_s1 + r0 + 1] = sc_c*dd1.x + sc_m*dd1.y;
+        }
     }
 }
 
-// one warp per (output channel, token): the gain and forget dot products over the rank and the combine
+// 32 output channels per block, 8 threads per channel with float4 loads, cached gate in shared memory, coalesced store
+static __global__ void loop_ctrl_up_f32_fast(
+        const float * cur, const float * msg, const float * gate, const float * wg, const float * wf, float * dst,
+        const int n, const int rank, const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1,
+        const int64_t wg_s1, const int64_t wf_s1, const int64_t dst_s1) {
+    ggml_cuda_pdl_lc();
+    const int tid   = threadIdx.x;
+    const int t     = blockIdx.y;
+    const int rank4 = rank/4;
+
+    __shared__ float4 s_gate4[64];
+    __shared__ float  s_g[32];
+    __shared__ float  s_f[32];
+
+    const float4 * gt4 = (const float4 *) (gate + t*gate_s1);
+
+    ggml_cuda_pdl_sync();
+    if (tid < rank4) {
+        s_gate4[tid] = gt4[tid];
+    }
+    __syncthreads();
+
+    const int ch  = tid/8;
+    const int sub = tid%8;
+    const int i   = blockIdx.x*32 + ch;
+
+    float g = 0.0f;
+    float f = 0.0f;
+    if (i < n) {
+        const float4 * wg4 = (const float4 *) (wg + i*wg_s1);
+        const float4 * wf4 = (const float4 *) (wf + i*wf_s1);
+        for (int k = sub; k < rank4; k += 8) {
+            const float4 x  = s_gate4[k];
+            const float4 g4 = wg4[k];
+            const float4 f4 = wf4[k];
+            g += g4.x*x.x + g4.y*x.y + g4.z*x.z + g4.w*x.w;
+            f += f4.x*x.x + f4.y*x.y + f4.z*x.z + f4.w*x.w;
+        }
+    }
+    g = warp_reduce_sum<8>(g);
+    f = warp_reduce_sum<8>(f);
+
+    if (sub == 0) {
+        s_g[ch] = g;
+        s_f[ch] = f;
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        const int oi = blockIdx.x*32 + tid;
+        if (oi < n) {
+            const float c = cur[t*cur_s1 + oi];
+            const float m = msg[t*msg_s1 + oi];
+            const float a = __fsub_rn(c, __fmul_rn(tanhf(s_f[tid]), c));
+            dst[t*dst_s1 + oi] = __fadd_rn(a, __fmul_rn(tanhf(s_g[tid]), m));
+        }
+    }
+}
+
+// generic fallback: one warp per (output channel, token)
 static __global__ void loop_ctrl_up_f32(
         const float * cur, const float * msg, const float * gate, const float * wg, const float * wf, float * dst,
         const int n, const int rank, const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1,
@@ -374,23 +537,49 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(w_down->ne[0] == 2*n && w_gain->ne[0] == rank && w_forget->ne[0] == rank && w_gain->ne[1] == n && w_forget->ne[1] == n);
     GGML_ASSERT(T <= GGML_CUDA_LOOP_CTRL_MAX_TOKENS);
 
+    const int64_t cur_s1  = cur->nb[1]/sizeof(float);
+    const int64_t msg_s1  = msg->nb[1]/sizeof(float);
+    const int64_t wd_s1   = w_down->nb[1]/sizeof(float);
+    const int64_t gate_s1 = gate->nb[1]/sizeof(float);
+    const int64_t wg_s1   = w_gain->nb[1]/sizeof(float);
+    const int64_t wf_s1   = w_forget->nb[1]/sizeof(float);
+    const int64_t dst_s1  = dst->nb[1]/sizeof(float);
+
     cudaStream_t stream = ctx.stream();
 
     {
-        const int block_size = 256;
-        const ggml_cuda_kernel_launch_params params(dim3(rank, T, 1), dim3(block_size, 1, 1), 0, stream);
-        ggml_cuda_kernel_launch(loop_ctrl_down_f32<block_size>, params,
-                (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data, (int) n,
-                (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)),
-                (int64_t) (w_down->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)), eps);
+        const int block_size = 128;
+        const bool down_vec4 = (n % 4 == 0) && (wd_s1 % 4 == 0) &&
+            (T == 1 || (cur_s1 % 4 == 0 && msg_s1 % 4 == 0)) &&
+            (((uintptr_t) cur->data | (uintptr_t) msg->data | (uintptr_t) w_down->data) & 15) == 0;
+        const ggml_cuda_kernel_launch_params params(dim3((rank + 1)/2, T, 1), dim3(block_size, 1, 1), 0, stream);
+        if (down_vec4) {
+            ggml_cuda_kernel_launch(loop_ctrl_down_f32<block_size, true>, params,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data,
+                    (int) n, (int) rank, cur_s1, msg_s1, wd_s1, gate_s1, eps);
+        } else {
+            ggml_cuda_kernel_launch(loop_ctrl_down_f32<block_size, false>, params,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data, (float *) gate->data,
+                    (int) n, (int) rank, cur_s1, msg_s1, wd_s1, gate_s1, eps);
+        }
     }
     {
-        const int rows_per_block = 8;
-        const ggml_cuda_kernel_launch_params params(dim3((n + rows_per_block - 1)/rows_per_block, T, 1), dim3(WARP_SIZE, rows_per_block, 1), 0, stream);
-        ggml_cuda_kernel_launch(loop_ctrl_up_f32, params,
-                (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
-                (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data, (int) n, (int) rank,
-                (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)),
-                (int64_t) (w_gain->nb[1]/sizeof(float)), (int64_t) (w_forget->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
+        const bool up_fast = (rank <= 256) && (rank % 4 == 0) && (wg_s1 % 4 == 0) && (wf_s1 % 4 == 0) &&
+            (T == 1 || gate_s1 % 4 == 0) &&
+            (((uintptr_t) gate->data | (uintptr_t) w_gain->data | (uintptr_t) w_forget->data) & 15) == 0;
+        if (up_fast) {
+            const ggml_cuda_kernel_launch_params params(dim3((n + 31)/32, T, 1), dim3(256, 1, 1), 0, stream);
+            ggml_cuda_kernel_launch(loop_ctrl_up_f32_fast, params,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
+                    (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
+                    (int) n, (int) rank, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1);
+        } else {
+            const int rows_per_block = 8;
+            const ggml_cuda_kernel_launch_params params(dim3((n + rows_per_block - 1)/rows_per_block, T, 1), dim3(WARP_SIZE, rows_per_block, 1), 0, stream);
+            ggml_cuda_kernel_launch(loop_ctrl_up_f32, params,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
+                    (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
+                    (int) n, (int) rank, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1);
+        }
     }
 }

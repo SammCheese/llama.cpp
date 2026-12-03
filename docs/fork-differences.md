@@ -2,10 +2,10 @@
 
 > **AI Disclaimer:** The fork-specific features, tooling, and documentation described in this document were largely written and iterated on with AI assistance. They are experimental extensions built for personal research and local inference workflows.
 
-This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds ten groups of extensions:
+This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds eleven groups of extensions:
 
 1. **Compact K=V Global KV Cache for Gemma 4 & Gemma 4 Assistant**
-2. **Independent SWA KV Cache Quantization Types (`-ctks` / `-ctvs`) & Quantized KV Rotation Defaults**
+2. **Independent SWA KV Cache Types (`-ctks` / `-ctvs`) & Quantized KV Rotation Defaults**
 3. **Declarative Attention Dynamic KV Chunk Masking (`--declarative-attn`)**
 4. **Extended Control Vector (`cvec`) Steering Engine & Live Bridge C APIs**
 5. **Native `llama-sensory-forge` Control Vector Harvester & Optimizer Tool**
@@ -14,6 +14,7 @@ This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds
 8. **Sparse DoLa (Decoding by Contrasting Layers, `--dola-layers`) for Gemma 4**
 9. **Anti-Redundancy & Adaptive-K MoE Routing (`--moe-diversity`, `--moe-adaptive-k`, `--moe-adaptive-p`)**
 10. **Entropy-Gated MTP Lookahead Mini-Beam (`--mtp-beam-width`)**
+11. **Looped-MoE & Inkling2-Loop Engine Optimizations**
 
 ---
 
@@ -52,7 +53,7 @@ Hybrid Sliding-Window Attention (SWA) + global attention models (such as Gemma 4
   ```sh
   llama-server -m gemma4.gguf -ctk f16 -ctv f16 -ctks q8_0 -ctvs q8_0
   ```
-- **Modified files:** `include/llama.h`, `common/common.h`, `common/common.cpp`, `common/arg.cpp`, `src/llama-memory.h`, `src/llama-context.cpp`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.cpp`.
+- **Modified files:** `include/llama.h`, `common/common.h`, `common/common.cpp`, `common/arg.cpp`, `src/llama-memory.h`, `src/llama-context.cpp`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.cpp`, `src/llama-memory-hybrid-iswa.h`, `src/llama-memory-hybrid-iswa.cpp`, `src/llama-model.cpp`, `src/llama-graph.cpp`.
 
 ---
 
@@ -70,7 +71,7 @@ Implements Declarative Attention (arXiv:2609.02737), allowing a reasoning model 
 - **New C API (`include/llama.h`):**
   - `struct llama_pos_range { llama_pos p0; llama_pos p1; };` (`p1 < 0` means open-ended to `+inf`).
   - `LLAMA_API bool llama_memory_seq_mask_set(llama_memory_t mem, llama_seq_id seq_id, const struct llama_pos_range * ranges, size_t n_ranges);` (pass `NULL` / `0` to clear).
-- **Files & tests:** `common/declarative-attn.h`, `common/declarative-attn.cpp`, `tools/server/server-context.cpp`, `src/llama-memory.h`, `src/llama-kv-cells.h`, `src/llama-kv-cache.h`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.h`, `src/llama-kv-cache-iswa.cpp`, `src/llama-context.cpp`, `tests/test-declarative-attn.cpp`.
+- **Files & tests:** `common/declarative-attn.h`, `common/declarative-attn.cpp`, `tools/server/server-context.cpp`, `src/llama-memory.h`, `src/llama-kv-cells.h`, `src/llama-kv-cache.h`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.h`, `src/llama-kv-cache-iswa.cpp`, `src/llama-memory-hybrid-iswa.h`, `src/llama-memory-hybrid-iswa.cpp`, `src/llama-context.cpp`, `tests/test-declarative-attn.cpp`.
 
 ---
 
@@ -203,11 +204,33 @@ Extends `llama-speculative-simple` (`--spec-type draft-mtp`) so easy, low-entrop
 
 ---
 
+## 11. Looped-MoE & Inkling2-Loop Engine Optimizations
+
+Eliminates severe compute-buffer bloat, MoE cache duplication, missing hybrid-ISWA KV features, and per-token kernel overhead on looped MoE architectures (such as `inkling2_loop`, `metis16`, and `nanbeige`).
+
+- **Per-split cross-backend weight copies (`ggml/src/ggml-backend.cpp`, `src/llama-context.cpp`):**
+  - `ggml_backend_sched_split_graph()` now allocates a fresh copy in `split->input_copies` per split for cross-backend weights (`GGML_BACKEND_BUFFER_USAGE_WEIGHTS`) instead of caching one graph-wide copy in `hv_tensor_copies`.
+  - Prevents `gallocr` from holding all looped core layers' host-weight copies live across loop passes (cutting `-ub 256` CUDA compute buffer on `Inkling-2-Mini` from `6523.89 MiB` to `550.13 MiB`, removing the `-ub <= 300` OOM ceiling), re-enables sparse `sched_copy_experts()` on `LLM_ARCH_INKLING2_LOOP`, and ensures copy callbacks (including shared MoE cache slot maps) fire on every loop pass.
+- **Physical-layer deduplication & visit-normalized LRU in MoE cache (`src/llama-moe-cache.cpp`):**
+  - Deduplicates aliased virtual layers sharing the same `experts[0]` tensor via `phys_of[il]`, fixing 2x-3x host-expert overcounting and duplicate VRAM slot allocations on looped models (`25272 MiB` -> `12636 MiB` across 24 physical layers on `Inkling-2-Mini`).
+  - Normalizes `moe_cache_lru` CRF decay and eviction age by per-layer `visits[il]` (number of virtual passes aliasing each physical layer; `1` for non-looped models), preventing looped core layers from suffering 3x faster decay and 3x inflated eviction age in the shared slot bank.
+- **Hybrid-ISWA KV, Declarative Attention & Steering parity (`src/llama-memory-hybrid-iswa.{h,cpp}`, `src/llama-model.cpp`, `src/llama-graph.cpp`, `src/models/inkling2.cpp`):**
+  - Forwards `type_k_swa` / `type_v_swa` (`-ctks` / `-ctvs`) and `seq_mask_set()` (`--declarative-attn`) through `llama_memory_hybrid_iswa`.
+  - Wires Rademacher rotation signs (`self_k_signs`, `self_v_signs`, `self_k_signs_swa`, `self_v_signs_swa`) in `build_inp_mem_hybrid_iswa` and `build_inp_mem_hybrid_iswa_rel` so quantized KV caches (`q8_0`, `q4_0`) benefit from full sign-randomized Hadamard rotation.
+  - Adds `build_cvec(cur, il)` at layer output in `inkling2.cpp` for control vector and `llama-sensory-forge` steering across all virtual layer slots.
+- **Inkling2 graph & fused CUDA kernel optimizations (`src/models/inkling2.cpp`, `src/models/models.h`, `ggml/src/ggml-cuda/inkling2.{cu,cuh}`, `ggml/src/ggml-cuda/fusion.cu`):**
+  - Changes `mix()` and fused `depth_mix_f32` output layout from `[Q, n_embd, T]` to `[n_embd, Q, T]` with `float4` vectorization, coalesced stores, zero SWA copies, and zero decode-time `ggml_cont` query slices (~240 `ggml_cont` ops eliminated per token).
+  - Caches `ggml_pad(attn_rel_bias)` per physical layer (48 -> 24 pads per graph) and passes per-head `sinks` directly to FlashAttention on single-token decode (skipping 48 `[1025, 24]` bias subtractions per token).
+  - Vectorizes `loop_ctrl_down_f32` (`float4`, 2 rank rows/block, halving `cur`/`msg` reads and RMS reductions) and adds `loop_ctrl_up_f32_fast` (shared gate cache, 8-thread sub-warps, coalesced 32-channel stores).
+- **Modified files:** `ggml/src/ggml-backend.cpp`, `ggml/src/ggml-cuda/fusion.cu`, `ggml/src/ggml-cuda/inkling2.cu`, `ggml/src/ggml-cuda/inkling2.cuh`, `src/llama-context.cpp`, `src/llama-graph.cpp`, `src/llama-memory-hybrid-iswa.h`, `src/llama-memory-hybrid-iswa.cpp`, `src/llama-model.cpp`, `src/llama-moe-cache.cpp`, `src/models/inkling2.cpp`, `src/models/models.h`.
+
+---
+
 ## Summary of New CLI Flags & C APIs
 
 | Area | New CLI Flags / Env Vars | New Public C API Symbols (`include/llama.h`) |
 | --- | --- | --- |
-| Compact Gemma 4 K=V | Automatic (`*.attention.compact_kv_prepermuted` GGUF opt-in, `LLAMA_KV_COMPACT_DISABLE=1` to disable) | *(internal KV & CUDA FlashAttention optimization)* |
+| Compact Gemma 4 K=V | Automatic (`*.attention.compact_kv_prepermuted` GGUF opt-in, `LLAMA_KV_COMPACT_DISABLE=1` to disable) | *(internal KV & CUDA/ROCm/Vulkan FlashAttention optimization)* |
 | SWA KV Cache Types & Rotation | `-ctks` / `--cache-type-k-swa`, `-ctvs` / `--cache-type-v-swa` (`LLAMA_ARG_CACHE_TYPE_{K,V}_SWA`), default Rademacher signs & `n_rot_v <= 256` | `llama_context_params::{type_k_swa, type_v_swa}` |
 | Declarative Attention | `--declarative-attn`, `--da-chunk-size` (`LLAMA_ARG_DECLARATIVE_ATTN`, `LLAMA_ARG_DA_CHUNK_SIZE`) | `struct llama_pos_range`, `llama_memory_seq_mask_set` |
 | Extended cvec & Hooks | Used by `llama-sensory-forge` and runtime steering bridges | `enum llama_cvec_mode`, `llama_set_adapter_cvec_mode`, `llama_set_eval_callback`, `llama_batch_ext_n_tokens`, `llama_batch_ext_get_seq_id` |
@@ -217,3 +240,4 @@ Extends `llama-speculative-simple` (`--spec-type draft-mtp`) so easy, low-entrop
 | Sparse DoLa | `--dola-layers`, `--dola-alpha`, `--dola-min-p`, `--dola-top-k` | `llama_context_params::dola_*` |
 | MoE Diversity & Adaptive-K | `--moe-diversity`, `--moe-adaptive-k`, `--moe-adaptive-p` | `llama_context_params::{moe_diversity, moe_adaptive_k, moe_adaptive_p}` |
 | MTP Lookahead Mini-Beam | `--mtp-beam-width`, `--mtp-beam-depth`, `--mtp-beam-entropy`, `--mtp-beam-min-p` | *(CLI / `common_params` in `llama-speculative-simple`)* |
+| Looped-MoE & Inkling2-Loop | Automatic (plus `-ctks`/`-ctvs`, `--declarative-attn`, `cvec`, `--moe-cache-mib`) | *(internal scheduler, MoE cache, hybrid-ISWA & CUDA kernel optimizations)* |

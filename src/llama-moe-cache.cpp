@@ -48,6 +48,7 @@ struct moe_cache_lru {
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
     std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
+    std::vector<int32_t> visits;   // [n_layer] virtual passes aliasing each physical layer (1 for non-looped)
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
@@ -78,6 +79,7 @@ struct moe_cache_lru {
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
+        visits.assign(n_layer, 1);
         seen.assign(n_expert, 0);
     }
 
@@ -119,9 +121,10 @@ struct moe_cache_lru {
         return std::min(n_class - 1, (int) std::log2(crf[key]));
     }
 
-    // the CRF of a key, decayed by the time since its last use
+    // the CRF of a key, decayed by the token time since its last use
     float decayed_crf(int32_t il, int32_t key) const {
-        return crf[key]*std::exp2(-(clock[il] - last_use[key])/crf_half_life);
+        const float dt = (float) (clock[il] - last_use[key]) / (float) visits[il];
+        return crf[key]*std::exp2(-dt/crf_half_life);
     }
 
     // an unused key gets 1 because crf[key] is 0 prior to first use
@@ -163,8 +166,9 @@ struct moe_cache_lru {
             if (key < 0) {
                 return s; // unused slot
             }
-            const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
+            const int32_t kl    = key_layer(key);
+            const double  age   = (double) (clock[kl] - last_use[key]) / (double) visits[kl];
+            const double  score = std::ldexp(age, -c); // age/2^class
             if (score > res_score) {
                 res       = s;
                 res_score = score;
@@ -389,6 +393,7 @@ struct llama_moe_cache::impl {
     std::vector<device> devices;
     std::vector<group> groups;
     std::vector<layer> layers;
+    std::vector<int32_t> phys_of; // virtual layer -> first layer with the same expert tensors, -1 if not cached
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
@@ -417,7 +422,7 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t max_expert_used) :
-            n_expert_used(std::max<int32_t>(model.hparams.n_expert_used_max(), max_expert_used)), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+            n_expert_used(std::max<int32_t>(model.hparams.n_expert_used_max(), max_expert_used)), layers(model.layers.size()), phys_of(model.layers.size(), -1), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -437,10 +442,18 @@ struct llama_moe_cache::impl {
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+        // looped models alias the same physical expert tensors across passes, so deduplicate by experts[0]
+        std::unordered_map<const ggml_tensor *, int32_t> first_layer;
+        std::vector<int32_t> layer_visits(model.layers.size(), 1);
         for (size_t il = 0; il < model.layers.size(); ++il) {
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                continue;
+            }
+            if (const auto it_phys = first_layer.find(experts[0]); it_phys != first_layer.end()) {
+                phys_of[il] = it_phys->second;
+                layer_visits[it_phys->second]++;
                 continue;
             }
             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
@@ -464,6 +477,8 @@ struct llama_moe_cache::impl {
             if (it_dev == devices.end()) {
                 continue;
             }
+            first_layer[experts[0]] = (int32_t) il;
+            phys_of[il] = (int32_t) il;
             const int32_t id = (int32_t) (it_dev - devices.begin());
             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows; });
             if (it == groups.end()) {
@@ -559,6 +574,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            g.lru.visits = layer_visits;
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
@@ -747,7 +763,7 @@ struct llama_moe_cache::impl {
 
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const {
-        return devices[groups[layers[il].ig].id].backend;
+        return devices[groups[layers[phys_of[il]].ig].id].backend;
     }
 
     // trace format, little endian: "MCT1", then u32 n_layer, n_expert_used, n_group
@@ -798,10 +814,13 @@ struct llama_moe_cache::impl {
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const {
-        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+        if (il < 0 || il >= (int32_t) layers.size() || phys_of[il] < 0) {
             return nullptr;
         }
-        const layer & l = layers[il];
+        const layer & l = layers[phys_of[il]];
+        if (l.ig < 0) {
+            return nullptr;
+        }
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
         const group & g = groups[l.ig];
@@ -817,7 +836,11 @@ struct llama_moe_cache::impl {
     // the experts of layer il computed on the CPU: I32 [1, n_expert] in host memory, e for these experts, -1 for the others
     // nullptr if no misses of layer il are computed on the CPU for ubatches of n_tokens tokens
     ggml_tensor * get_cpu_map(int32_t il, int64_t n_tokens) const {
-        if (il < 0 || il >= (int32_t) layers.size() || layers[il].cpu_map == nullptr) {
+        if (il < 0 || il >= (int32_t) layers.size() || phys_of[il] < 0) {
+            return nullptr;
+        }
+        const layer & l = layers[phys_of[il]];
+        if (l.cpu_map == nullptr) {
             return nullptr;
         }
         // the scheduler would run the CPU part on a device that offloads such batches from host weights
@@ -833,7 +856,7 @@ struct llama_moe_cache::impl {
                 return nullptr;
             }
         }
-        return layers[il].cpu_map;
+        return l.cpu_map;
     }
 
     ggml_tensor * get_experts(const ggml_tensor * w) const {
@@ -1070,7 +1093,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
 
-    pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+    pimpl->layers[pimpl->phys_of[il]].n_used = (int32_t) selected_experts->ne[0];
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);

@@ -1485,13 +1485,13 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     return n - 1;
 }
 
-// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
+// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> TRANSPOSE -> CONT -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX -> MUL_MAT
 static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_tensor * node     = cgraph->nodes[i];
     const bool          has_norm = node->op == GGML_OP_RMS_NORM;
 
     const int j = i + (has_norm ? 1 : 0);
-    if (j + 1 >= cgraph->n_nodes) {
+    if (j + 3 >= cgraph->n_nodes) {
         return 0;
     }
 
@@ -1501,7 +1501,7 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         return 0;
     }
 
-    const bool has_rep = cgraph->nodes[j + 1]->op == GGML_OP_REPEAT;
+    const bool has_rep = cgraph->nodes[j + 3]->op == GGML_OP_REPEAT;
 
     ggml_op ops[8];
     int     n = 0;
@@ -1509,13 +1509,13 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         ops[n++] = GGML_OP_RMS_NORM;
     }
     ops[n++] = GGML_OP_CONCAT;
+    ops[n++] = GGML_OP_TRANSPOSE;
+    ops[n++] = GGML_OP_CONT;
     if (has_rep) {
         ops[n++] = GGML_OP_REPEAT;
     }
     ops[n++] = GGML_OP_MUL_MAT;
     ops[n++] = GGML_OP_SOFT_MAX;
-    ops[n++] = GGML_OP_TRANSPOSE;
-    ops[n++] = GGML_OP_CONT;
     ops[n++] = GGML_OP_MUL_MAT;
 
     if (i + n > cgraph->n_nodes) {
@@ -1527,19 +1527,20 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         }
     }
 
-    const ggml_tensor * rep = has_rep ? cgraph->nodes[j + 1] : nullptr;
-    const ggml_tensor * mm1 = cgraph->nodes[i + n - 5];
-    const ggml_tensor * sm  = cgraph->nodes[i + n - 4];
-    const ggml_tensor * tr  = cgraph->nodes[i + n - 3];
-    const ggml_tensor * ct  = cgraph->nodes[i + n - 2];
+    const ggml_tensor * tr  = cgraph->nodes[j + 1];
+    const ggml_tensor * ct  = cgraph->nodes[j + 2];
+    const ggml_tensor * rep = has_rep ? cgraph->nodes[j + 3] : nullptr;
+    const ggml_tensor * mm1 = cgraph->nodes[i + n - 3];
+    const ggml_tensor * sm  = cgraph->nodes[i + n - 2];
     ggml_tensor *       mm2 = cgraph->nodes[i + n - 1];
 
     const ggml_tensor * stack = cc->src[0];
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
     const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
 
-    if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
-        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr || mm2->src[0] != sm || mm2->src[1] != ct) {
+    if (tr->src[0] != cc || ct->src[0] != tr || mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) ||
+        sm->src[0] != mm1 || sm->src[1] || sm->src[2] || ggml_get_op_params_f32(sm, 1) != 0.0f ||
+        mm2->src[0] != ct || mm2->src[1] != sm) {
         return 0;
     }
 
@@ -1556,7 +1557,7 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > GGML_CUDA_DEPTH_MIX_MAX_ROWS ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 || (!has_rep && T != 1) ||
-        mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
+        mm2->ne[0] != ne || mm2->ne[1] != Q || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
         return 0;
     }
 

@@ -29,7 +29,9 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+                ggml_type   type_k_swa,
+                ggml_type   type_v_swa) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache_iswa(
         model,
@@ -48,7 +50,9 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        type_k_swa,
+        type_v_swa
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -174,6 +178,10 @@ void llama_memory_hybrid_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_
 void llama_memory_hybrid_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     mem_attn->seq_div(seq_id, p0, p1, d);
     mem_recr->seq_div(seq_id, p0, p1, d);
+}
+
+bool llama_memory_hybrid_iswa::seq_mask_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) {
+    return mem_attn->seq_mask_set(seq_id, ranges, n_ranges);
 }
 
 llama_pos llama_memory_hybrid_iswa::seq_pos_min(llama_seq_id seq_id) const {

@@ -87,6 +87,10 @@ layout (push_constant) uniform parameter {
 
 #define SINK_ENABLE_BIT (1<<24)
 #define N_LOG2_MASK 0xFFFF
+#define V_OFF_SHIFT 16
+#define V_OFF_MASK 0xFF
+#define K_OFF_SHIFT 25
+#define K_OFF_MASK 0x7F
 
 layout (binding = 4) readonly buffer S {float data_s[];};
 

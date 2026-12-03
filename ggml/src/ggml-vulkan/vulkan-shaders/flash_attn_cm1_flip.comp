@@ -275,8 +275,8 @@ void main() {
         slope_v = float(perElemOpComputeSlope(0, 0, ACC_TYPE(0), iq2));
     }
 
-    const uint32_t k_offset = (ik2 * p.nb12 + ik3 * p.nb13) / FaBlockBytesK;
-    const uint32_t v_offset = (iv2 * p.nb22 + iv3 * p.nb23) / FaBlockBytesV;
+    const uint32_t k_offset = (ik2 * p.nb12 + ik3 * p.nb13) / FaBlockBytesK + ((p.mask_n_head_log2 >> K_OFF_SHIFT) & K_OFF_MASK);
+    const uint32_t v_offset = (iv2 * p.nb22 + iv3 * p.nb23) / FaBlockBytesV + ((p.mask_n_head_log2 >> V_OFF_SHIFT) & V_OFF_MASK);
     uint32_t m_offset = 0;
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
     fl_mo_offset = mo_stride * i;

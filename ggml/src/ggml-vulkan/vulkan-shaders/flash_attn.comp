@@ -181,8 +181,8 @@ void main() {
     uint32_t mo_offset = mo_stride * i;
 
     // FaBlockBytesK/V == 2 for f16, 16 for f32, ggml block byte size for quants.
-    uint32_t k_offset = (ik2*p.nb12 + ik3*p.nb13) / FaBlockBytesK;
-    uint32_t v_offset = (iv2*p.nb22 + iv3*p.nb23) / FaBlockBytesV;
+    uint32_t k_offset = (ik2*p.nb12 + ik3*p.nb13) / FaBlockBytesK + ((p.mask_n_head_log2 >> K_OFF_SHIFT) & K_OFF_MASK);
+    uint32_t v_offset = (iv2*p.nb22 + iv3*p.nb23) / FaBlockBytesV + ((p.mask_n_head_log2 >> V_OFF_SHIFT) & V_OFF_MASK);
     uint32_t m_offset = (GQA_TOK > 1 ? 0u : gqa_iq1)*KV;
     if (p.nem2 != 1 || p.nem3 != 1) {
         m_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV;

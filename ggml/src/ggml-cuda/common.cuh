@@ -1416,6 +1416,14 @@ struct ggml_cuda_pool_alloc {
         return ptr;
     }
 
+    void free() {
+        if (ptr != nullptr) {
+            pool->free(ptr, actual_size);
+            ptr = nullptr;
+            actual_size = 0;
+        }
+    }
+
     ggml_cuda_pool_alloc(const ggml_cuda_pool_alloc &) = delete;
     ggml_cuda_pool_alloc(ggml_cuda_pool_alloc &&) = delete;
     ggml_cuda_pool_alloc& operator=(const ggml_cuda_pool_alloc &) = delete;
@@ -1525,6 +1533,7 @@ struct ggml_backend_cuda_context {
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+    std::unique_ptr<ggml_cuda_pool> q8_1_pools[GGML_CUDA_MAX_DEVICES];
 
     static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
 
@@ -1538,6 +1547,91 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    ggml_cuda_pool & q8_1_pool(int device) {
+        if (q8_1_pools[device] == nullptr) {
+            q8_1_pools[device] = new_pool_for_device(*this, device, 0);
+        }
+        return *q8_1_pools[device];
+    }
+
+    ggml_cuda_pool & q8_1_pool() {
+        return q8_1_pool(device);
+    }
+
+    // single-entry cache for quantized Q8_1 activations reused by same-input MUL_MATs (e.g. Q/K/V/gate/rel/sink)
+    struct q8_1_cache_entry {
+        ggml_cuda_pool_alloc<char> buf;
+        const void * src_data      = nullptr;
+        size_t       src_nbytes    = 0;
+        ggml_type    src_type      = GGML_TYPE_COUNT;
+        ggml_type    mmq_src0_type = GGML_TYPE_COUNT;
+        int64_t      ne[4]         = {};
+        size_t       nb[4]         = {};
+        size_t       buf_size      = 0;
+        bool         is_mmq        = false;
+        bool         valid         = false;
+
+        static size_t tensor_span(const ggml_tensor * t) {
+            size_t span = ggml_row_size(t->type, t->ne[0]);
+            if (t->ne[1] > 1) span += (size_t) (t->ne[1] - 1) * t->nb[1];
+            if (t->ne[2] > 1) span += (size_t) (t->ne[2] - 1) * t->nb[2];
+            if (t->ne[3] > 1) span += (size_t) (t->ne[3] - 1) * t->nb[3];
+            return span;
+        }
+
+        bool matches(const ggml_tensor * src1, size_t req_bytes, bool mmq, ggml_type src0_type) const {
+            return valid && is_mmq == mmq && (!mmq || mmq_src0_type == src0_type) &&
+                src_data == src1->data && src_type == src1->type && buf_size >= req_bytes &&
+                ne[0] == src1->ne[0] && ne[1] == src1->ne[1] && ne[2] == src1->ne[2] && ne[3] == src1->ne[3] &&
+                nb[0] == src1->nb[0] && nb[1] == src1->nb[1] && nb[2] == src1->nb[2] && nb[3] == src1->nb[3];
+        }
+
+        char * ensure_alloc(ggml_cuda_pool & p, size_t req_bytes) {
+            invalidate();
+            if (buf.get() == nullptr || buf.actual_size < req_bytes) {
+                buf.free();
+                buf.alloc(p, req_bytes);
+            }
+            return buf.get();
+        }
+
+        void set(const ggml_tensor * src1, size_t alloc_bytes, bool mmq, ggml_type src0_type) {
+            src_data      = src1->data;
+            src_nbytes    = tensor_span(src1);
+            src_type      = src1->type;
+            mmq_src0_type = src0_type;
+            for (int d = 0; d < 4; ++d) {
+                ne[d] = src1->ne[d];
+                nb[d] = src1->nb[d];
+            }
+            buf_size = alloc_bytes;
+            is_mmq   = mmq;
+            valid    = true;
+        }
+
+        void invalidate() {
+            valid      = false;
+            src_data   = nullptr;
+            src_nbytes = 0;
+            buf_size   = 0;
+        }
+
+        void invalidate_if_overlaps(const void * dst_data, size_t dst_nbytes) {
+            if (!valid || dst_data == nullptr || dst_nbytes == 0) {
+                return;
+            }
+            const uintptr_t s0 = (uintptr_t) src_data;
+            const uintptr_t s1 = s0 + src_nbytes;
+            const uintptr_t d0 = (uintptr_t) dst_data;
+            const uintptr_t d1 = d0 + dst_nbytes;
+            if (d0 < s1 && s0 < d1) {
+                invalidate();
+            }
+        }
+    };
+    q8_1_cache_entry q8_1_cache;
+    bool q8_1_cache_enabled = false;
 };
 
 struct ggml_cuda_mm_fusion_args_host {

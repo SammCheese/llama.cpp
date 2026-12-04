@@ -508,6 +508,26 @@ void ggml_backend_tensor_set_2d_async(ggml_backend_t backend, struct ggml_tensor
     backend->iface.set_tensor_2d_async(backend, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
 
+void ggml_backend_tensor_set_batch_async(ggml_backend_t backend, struct ggml_tensor * const * tensors, const void * const * data,
+            const size_t * offsets, const size_t * sizes, size_t n_copies) {
+    GGML_ASSERT(backend);
+    if (n_copies == 0) {
+        return;
+    }
+    if (n_copies == 1 || backend->iface.set_tensor_batch_async == NULL) {
+        for (size_t i = 0; i < n_copies; i++) {
+            ggml_backend_tensor_set_async(backend, tensors[i], data[i], offsets[i], sizes[i]);
+        }
+        return;
+    }
+    for (size_t i = 0; i < n_copies; i++) {
+        GGML_ASSERT(tensors[i]);
+        GGML_ASSERT(tensors[i]->data != NULL && "tensor not allocated");
+        GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor write out of bounds");
+    }
+    backend->iface.set_tensor_batch_async(backend, tensors, data, offsets, sizes, n_copies);
+}
+
 void ggml_backend_tensor_get_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size,
             size_t n_copies, size_t stride_tensor, size_t stride_data) {
     GGML_ASSERT(backend);

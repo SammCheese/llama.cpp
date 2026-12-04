@@ -1642,12 +1642,27 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t nbytes_q8_1 = (size_t) ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1_tmp;
+    const char * src1_q8_1_ptr = nullptr;
+    const bool use_q8_1_cache = ctx.q8_1_cache_enabled && ctx.curr_stream_no == 0;
+    if (use_q8_1_cache && ctx.q8_1_cache.matches(src1, nbytes_q8_1, /*mmq=*/ false, src0->type)) {
+        src1_q8_1_ptr = ctx.q8_1_cache.buf.get();
+    } else {
+        char * dst_q8_1 = nullptr;
+        if (use_q8_1_cache) {
+            dst_q8_1 = ctx.q8_1_cache.ensure_alloc(ctx.q8_1_pool(), nbytes_q8_1);
+        } else {
+            dst_q8_1 = src1_q8_1_tmp.alloc(ctx.pool(), nbytes_q8_1);
+        }
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, dst_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        if (use_q8_1_cache) {
+            ctx.q8_1_cache.set(src1, nbytes_q8_1, /*mmq=*/ false, src0->type);
+        }
+        src1_q8_1_ptr = dst_q8_1;
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1673,7 +1688,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

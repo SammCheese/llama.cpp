@@ -3,6 +3,7 @@
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
+#include "fwht.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
@@ -1953,9 +1954,205 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+struct ggml_cuda_fwht_match {
+    const ggml_tensor * src         = nullptr;
+    const ggml_tensor * pre_signs   = nullptr;
+    const ggml_tensor * post_signs  = nullptr;
+    const ggml_tensor * idxs        = nullptr;
+    ggml_tensor *       dst         = nullptr;
+    int64_t             fwht_n      = 0;
+    int                 node_count  = 0;
+    bool                is_set_rows = false;
+};
+
+static bool ggml_cuda_match_fwht(const ggml_cgraph * cgraph, int i, ggml_cuda_fwht_match & m) {
+    auto is_supported_n = [](int64_t n) {
+        return n == 64 || n == 128 || n == 256 || n == 512;
+    };
+    auto is_hadamard_mm = [&](const ggml_tensor * mm) {
+        return ggml_cuda_op_mul_mat_use_fwht(mm) && is_supported_n(mm->src[0]->ne[0]);
+    };
+    auto split_signs_mul = [](const ggml_tensor * mul, int64_t fwht_n, const ggml_tensor *& x, const ggml_tensor *& signs) {
+        if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul)) {
+            return false;
+        }
+        auto check = [&](const ggml_tensor * a, const ggml_tensor * b) {
+            return a && b &&
+                (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16) && ggml_is_contiguous(a) && ggml_are_same_shape(a, mul) &&
+                b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && b->ne[0] == mul->ne[0] &&
+                b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && b->ne[0] % fwht_n == 0;
+        };
+        if (check(mul->src[0], mul->src[1])) {
+            x = mul->src[0];
+            signs = mul->src[1];
+            return true;
+        }
+        if (check(mul->src[1], mul->src[0])) {
+            x = mul->src[1];
+            signs = mul->src[0];
+            return true;
+        }
+        return false;
+    };
+    auto check_set_rows_tail = [](const ggml_tensor * mm, const ggml_tensor * r4d, const ggml_tensor * view,
+                                  const ggml_tensor * opt_k_r, ggml_tensor * sr) {
+        const int64_t fwht_n = mm->src[0]->ne[0];
+        if (r4d->src[0] != mm || !ggml_is_contiguous(r4d)) {
+            return false;
+        }
+        if (view->src[0] != r4d || view->view_offs != 0 || !ggml_is_contiguous(view) ||
+            view->ne[2] != 1 || view->ne[3] != 1 || ggml_nelements(view) != ggml_nelements(mm)) {
+            return false;
+        }
+        if (sr->src[0] != view || (opt_k_r && sr->src[2] != opt_k_r)) {
+            return false;
+        }
+        const ggml_tensor * idxs = sr->src[1];
+        if (!idxs || idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(idxs) ||
+            idxs->ne[0] != view->ne[1] || idxs->ne[1] != 1 || idxs->ne[2] != 1 || idxs->ne[3] != 1) {
+            return false;
+        }
+        if (sr->ne[0] != view->ne[0] || sr->ne[2] != 1 || sr->ne[3] != 1 || sr->ne[0] % fwht_n != 0) {
+            return false;
+        }
+        return sr->type == GGML_TYPE_Q8_0 || sr->type == GGML_TYPE_Q4_0 ||
+               sr->type == GGML_TYPE_F16  || sr->type == GGML_TYPE_F32;
+    };
+
+    const ggml_tensor * first = cgraph->nodes[i];
+
+    if (first->op == GGML_OP_MUL) {
+        // Pattern 2a: MUL(x, signs) -> RESHAPE -> MUL_MAT(HADAMARD) -> RESHAPE -> VIEW -> [RESHAPE(k)] -> SET_ROWS
+        for (bool has_k_reshape : { true, false }) {
+            const int count = has_k_reshape ? 7 : 6;
+            const ggml_op ops7[] = { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_SET_ROWS };
+            const ggml_op ops6[] = { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+            const int out_idx = i + count - 1;
+            if (!ggml_can_fuse_subgraph(cgraph, i, count, has_k_reshape ? ops7 : ops6, &out_idx, 1)) {
+                continue;
+            }
+            const ggml_tensor * mul  = cgraph->nodes[i];
+            const ggml_tensor * r2d  = cgraph->nodes[i + 1];
+            const ggml_tensor * mm   = cgraph->nodes[i + 2];
+            const ggml_tensor * r4d  = cgraph->nodes[i + 3];
+            const ggml_tensor * view = cgraph->nodes[i + 4];
+            const ggml_tensor * kr   = has_k_reshape ? cgraph->nodes[i + 5] : nullptr;
+            ggml_tensor *       sr   = cgraph->nodes[out_idx];
+
+            if (r2d->src[0] != mul || mm->src[1] != r2d || !is_hadamard_mm(mm)) {
+                continue;
+            }
+            const int64_t fwht_n = mm->src[0]->ne[0];
+            const ggml_tensor * x = nullptr;
+            const ggml_tensor * signs = nullptr;
+            if (!split_signs_mul(mul, fwht_n, x, signs) || !check_set_rows_tail(mm, r4d, view, kr, sr)) {
+                continue;
+            }
+            m = { x, signs, nullptr, sr->src[1], sr, fwht_n, count, true };
+            return true;
+        }
+
+        // Pattern 1: MUL(x, signs) -> RESHAPE -> MUL_MAT(HADAMARD)
+        {
+            const ggml_op ops3[] = { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+            const int out_idx = i + 2;
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1)) {
+                const ggml_tensor * mul = cgraph->nodes[i];
+                const ggml_tensor * r2d = cgraph->nodes[i + 1];
+                ggml_tensor *       mm  = cgraph->nodes[i + 2];
+                if (r2d->src[0] == mul && mm->src[1] == r2d && is_hadamard_mm(mm)) {
+                    const int64_t fwht_n = mm->src[0]->ne[0];
+                    const ggml_tensor * x = nullptr;
+                    const ggml_tensor * signs = nullptr;
+                    if (split_signs_mul(mul, fwht_n, x, signs)) {
+                        m = { x, signs, nullptr, nullptr, mm, fwht_n, 3, false };
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    if (first->op == GGML_OP_MUL_MAT && is_hadamard_mm(first)) {
+        const ggml_tensor * mm = first;
+        const int64_t fwht_n = mm->src[0]->ne[0];
+
+        // Pattern 2b: MUL_MAT(HADAMARD) -> RESHAPE -> VIEW -> [RESHAPE(k)] -> SET_ROWS
+        for (bool has_k_reshape : { true, false }) {
+            const int count = has_k_reshape ? 5 : 4;
+            const ggml_op ops5[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_SET_ROWS };
+            const ggml_op ops4[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+            const int out_idx = i + count - 1;
+            if (!ggml_can_fuse_subgraph(cgraph, i, count, has_k_reshape ? ops5 : ops4, &out_idx, 1)) {
+                continue;
+            }
+            const ggml_tensor * r4d  = cgraph->nodes[i + 1];
+            const ggml_tensor * view = cgraph->nodes[i + 2];
+            const ggml_tensor * kr   = has_k_reshape ? cgraph->nodes[i + 3] : nullptr;
+            ggml_tensor *       sr   = cgraph->nodes[out_idx];
+
+            if (!check_set_rows_tail(mm, r4d, view, kr, sr)) {
+                continue;
+            }
+            m = { mm->src[1], nullptr, nullptr, sr->src[1], sr, fwht_n, count, true };
+            return true;
+        }
+
+        // Pattern 3: MUL_MAT(HADAMARD) -> RESHAPE -> RESHAPE -> [VIEW(o_signs)] -> MUL(x, o_signs)
+        for (bool has_signs_view : { true, false }) {
+            const int count = has_signs_view ? 5 : 4;
+            const ggml_op ops5[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_MUL };
+            const ggml_op ops4[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL };
+            const int out_idx = i + count - 1;
+            if (!ggml_can_fuse_subgraph(cgraph, i, count, has_signs_view ? ops5 : ops4, &out_idx, 1)) {
+                continue;
+            }
+            const ggml_tensor * r1  = cgraph->nodes[i + 1];
+            const ggml_tensor * r2  = cgraph->nodes[i + 2];
+            const ggml_tensor * sv  = has_signs_view ? cgraph->nodes[i + 3] : nullptr;
+            ggml_tensor *       mul = cgraph->nodes[out_idx];
+            if (r1->src[0] != mm || r2->src[0] != r1 || !ggml_is_contiguous(r1) || !ggml_is_contiguous(r2)) {
+                continue;
+            }
+            const ggml_tensor * x = nullptr;
+            const ggml_tensor * signs = nullptr;
+            if (!split_signs_mul(mul, fwht_n, x, signs) || x != r2 || (sv && signs != sv)) {
+                continue;
+            }
+            m = { mm->src[1], nullptr, signs, nullptr, mul, fwht_n, count, false };
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static int ggml_cuda_try_fuse_fwht(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_op op = cgraph->nodes[i]->op;
+    if (op != GGML_OP_MUL && op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    ggml_cuda_fwht_match m;
+    if (!ggml_cuda_match_fwht(cgraph, i, m)) {
+        return 0;
+    }
+    const int out_idx = i + m.node_count - 1;
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, m.node_count, &out_idx, 1)) {
+        return 0;
+    }
+    const bool ok = m.is_set_rows
+        ? ggml_cuda_op_fwht_set_rows(*cuda_ctx, m.src, m.pre_signs, m.fwht_n, m.idxs, m.dst)
+        : ggml_cuda_op_fwht_fused(*cuda_ctx, m.src, m.pre_signs, m.post_signs, m.fwht_n, m.dst);
+    return ok ? m.node_count - 1 : 0;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_fwht(cuda_ctx, cgraph, i)) {
         return n;
     }
 
@@ -2530,6 +2727,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 i += 2;
                 continue;
             }
+        }
+
+        ggml_cuda_fwht_match fwht_match;
+        if (ggml_cuda_match_fwht(cgraph, i, fwht_match)) {
+            add_alloc_deps(i, i + fwht_match.node_count - 1);
+            i += fwht_match.node_count - 1;
+            continue;
         }
 
         ggml_cuda_moe_weighted_reduction_match match;

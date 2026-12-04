@@ -437,9 +437,13 @@ private:
 
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
-        const ggml_tensor *  ids = nullptr;
-        std::vector<int32_t> ids_data;
-        std::vector<bool>    used;
+        const ggml_tensor *        ids = nullptr;
+        std::vector<int32_t>       ids_data;
+        std::vector<bool>          used;
+        std::vector<ggml_tensor *> batch_tensors;
+        std::vector<const void *>  batch_srcs;
+        std::vector<size_t>        batch_offsets;
+        std::vector<size_t>        batch_sizes;
 
         void reset() {
             ids = nullptr;

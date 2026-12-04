@@ -161,9 +161,35 @@ void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_sh
     }
 }
 
+// ggml_cuda_memcpy_1 is not used here: its __restrict__ pointers give read-only loads, which are not safe with PDL
+template <int VEC>
+static __device__ __forceinline__ void depth_mix_load(float (&v)[VEC], const float * x) {
+    static_assert(VEC == 1 || VEC == 4, "depth_mix: VEC must be 1 or 4");
+    if constexpr (VEC == 4) {
+        const float4 x4 = *(const float4 *) x;
+        v[0] = x4.x;
+        v[1] = x4.y;
+        v[2] = x4.z;
+        v[3] = x4.w;
+    } else {
+        v[0] = x[0];
+    }
+}
+
+template <int VEC>
+static __device__ __forceinline__ void depth_mix_store(float * x, const float (&v)[VEC]) {
+    static_assert(VEC == 1 || VEC == 4, "depth_mix: VEC must be 1 or 4");
+    if constexpr (VEC == 4) {
+        *(float4 *) x = make_float4(v[0], v[1], v[2], v[3]);
+    } else {
+        x[0] = v[0];
+    }
+}
+
 // one block per (query, token): the dot products of the B stack rows and of cur with the query, the softmax over the
 // B + 1 rows and the weighted sum; the norm of cur is a scale of its dot product
-template <int block_size, bool vec4>
+// a thread takes VEC adjacent elements per access, VEC = 4 needs n % 4 == 0 and 16 byte aligned rows
+template <int block_size, int VEC>
 static __global__ void depth_mix_f32(
         const float * stack, const float * cur, const float * query, float * dst, const int n, const int B, const int Q,
         const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1, const int64_t query_s1,
@@ -191,37 +217,26 @@ static __global__ void depth_mix_f32(
 
     ggml_cuda_pdl_sync();
 
-    if constexpr (vec4) {
-        const int n4 = n/4;
-        const int64_t st_s1_4 = stack_s1/4;
-        const float4 * qv4 = (const float4 *) qv;
-        const float4 * st4 = (const float4 *) st;
-        const float4 * xc4 = (const float4 *) xc;
-        for (int i = tid; i < n4; i += block_size) {
-            const float4 qi = qv4[i];
+    for (int i = tid*VEC; i < n; i += block_size*VEC) {
+        float qi[VEC];
+        depth_mix_load(qi, qv + i);
 #pragma unroll
-            for (int r = 0; r < MAX; ++r) {
-                if (r < B) {
-                    const float4 si = st4[r*st_s1_4 + i];
-                    acc[r] += si.x*qi.x + si.y*qi.y + si.z*qi.z + si.w*qi.w;
+        for (int r = 0; r < MAX; ++r) {
+            if (r < B) {
+                float si[VEC];
+                depth_mix_load(si, st + r*stack_s1 + i);
+#pragma unroll
+                for (int j = 0; j < VEC; ++j) {
+                    acc[r] += si[j]*qi[j];
                 }
             }
-            const float4 xi = xc4[i];
-            acc[MAX]     += xi.x*qi.x + xi.y*qi.y + xi.z*qi.z + xi.w*qi.w;
-            acc[MAX + 1] += xi.x*xi.x + xi.y*xi.y + xi.z*xi.z + xi.w*xi.w;
         }
-    } else {
-        for (int i = tid; i < n; i += block_size) {
-            const float qi = qv[i];
+        float xi[VEC];
+        depth_mix_load(xi, xc + i);
 #pragma unroll
-            for (int r = 0; r < MAX; ++r) {
-                if (r < B) {
-                    acc[r] += st[r*stack_s1 + i]*qi;
-                }
-            }
-            const float xi = xc[i];
-            acc[MAX]     += xi*qi;
-            acc[MAX + 1] += xi*xi;
+        for (int j = 0; j < VEC; ++j) {
+            acc[MAX]     += xi[j]*qi[j];
+            acc[MAX + 1] += xi[j]*xi[j];
         }
     }
 
@@ -276,43 +291,28 @@ static __global__ void depth_mix_f32(
     }
     p_cur *= inv*sc;
 
-    if constexpr (vec4) {
-        const int n4 = n/4;
-        const int64_t st_s1_4 = stack_s1/4;
-        const float4 * st4  = (const float4 *) st;
-        const float4 * xc4  = (const float4 *) xc;
-        float4       * dst4 = (float4 *) (dst + ((int64_t) t*Q + q)*n);
-        for (int i = tid; i < n4; i += block_size) {
-            float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = tid*VEC; i < n; i += block_size*VEC) {
+        float o[VEC] = {0.0f};
 #pragma unroll
-            for (int r = 0; r < MAX; ++r) {
-                if (r < B) {
-                    const float4 si = st4[r*st_s1_4 + i];
-                    o.x += acc[r]*si.x;
-                    o.y += acc[r]*si.y;
-                    o.z += acc[r]*si.z;
-                    o.w += acc[r]*si.w;
+        for (int r = 0; r < MAX; ++r) {
+            if (r < B) {
+                float si[VEC];
+                depth_mix_load(si, st + r*stack_s1 + i);
+#pragma unroll
+                for (int j = 0; j < VEC; ++j) {
+                    o[j] += acc[r]*si[j];
                 }
             }
-            const float4 xi = xc4[i];
-            o.x += p_cur*xi.x;
-            o.y += p_cur*xi.y;
-            o.z += p_cur*xi.z;
-            o.w += p_cur*xi.w;
-            dst4[i] = o;
         }
-    } else {
-        for (int i = tid; i < n; i += block_size) {
-            float o = 0.0f;
+        float xi[VEC];
+        depth_mix_load(xi, xc + i);
 #pragma unroll
-            for (int r = 0; r < MAX; ++r) {
-                if (r < B) {
-                    o += acc[r]*st[r*stack_s1 + i];
-                }
-            }
-            o += p_cur*xc[i];
-            dst[((int64_t) t*Q + q)*n + i] = o;
+        for (int j = 0; j < VEC; ++j) {
+            o[j] += p_cur*xi[j];
         }
+
+        // dst is [n, Q, T]
+        depth_mix_store(dst + ((int64_t) t*Q + q)*n + i, o);
     }
 }
 
@@ -328,29 +328,23 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == n && dst->ne[1] == Q && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
-    const int64_t stack_s1 = stack->nb[1]/sizeof(float);
-    const int64_t stack_s2 = stack->nb[2]/sizeof(float);
-    const int64_t cur_s1   = cur->nb[2]/sizeof(float);
-    const int64_t query_s1 = query->nb[1]/sizeof(float);
-
-    const bool use_vec4 = (n % 4 == 0) && (stack_s1 % 4 == 0) &&
-        (T == 1 || (stack_s2 % 4 == 0 && cur_s1 % 4 == 0)) &&
-        (Q == 1 || query_s1 % 4 == 0) &&
-        (((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) & 15) == 0;
-
-    const int  block_size = 256;
+    const int  block_size = 192;
     const dim3 grid(Q, T, 1);
 
+    // 16 byte accesses: n, the row strides and the base addresses must be multiples of 4 floats
+    const bool use_vec4 = n % 4 == 0 && stack->nb[1] % 16 == 0 &&
+        (T == 1 || (stack->nb[2] | cur->nb[2]) % 16 == 0) &&
+        (Q == 1 || query->nb[1] % 16 == 0) &&
+        ((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) % 16 == 0;
+    auto kernel = use_vec4 ? depth_mix_f32<block_size, 4> : depth_mix_f32<block_size, 1>;
+
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
-    if (use_vec4) {
-        ggml_cuda_kernel_launch(depth_mix_f32<block_size, true>, params,
-                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
-                (int) n, (int) B, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale);
-    } else {
-        ggml_cuda_kernel_launch(depth_mix_f32<block_size, false>, params,
-                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
-                (int) n, (int) B, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale);
-    }
+    ggml_cuda_kernel_launch(kernel, params,
+            (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
+            (int) n, (int) B, (int) Q,
+            (int64_t) (stack->nb[1]/sizeof(float)), (int64_t) (stack->nb[2]/sizeof(float)),
+            (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)),
+            norm_cur, eps, scale);
 }
 
 // one block per (2 rank rows, token): halves cur/msg reads and RMS reductions, uses float4 when aligned

@@ -430,6 +430,9 @@ extern "C" {
         int32_t  moe_adaptive_k;         // override max active MoE experts per layer (0 = model default, 1..32)
         float    moe_adaptive_p;         // cumulative router mass threshold in (0, 1) to prune excess tail experts (0.0 = disabled)
 
+        float    adhd;                   // ADHD inference strength in [0.0, 2.0] (0.0 = disabled, typical 0.3..1.0)
+        uint32_t adhd_seed;              // RNG seed for ADHD attention/router perturbations (LLAMA_DEFAULT_SEED = random)
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
@@ -1721,6 +1724,12 @@ extern "C" {
     // 4. if no tokens are left -> pick EOT
     //
     LLAMA_API struct llama_sampler * llama_sampler_init_infill(const struct llama_vocab * vocab);
+
+    // ADHD sampler: boredom-driven focus wave, mild novelty preference, and clause-boundary tangent nudges
+    LLAMA_API struct llama_sampler * llama_sampler_init_adhd(
+        const struct llama_vocab * vocab,
+                           float   strength,
+                        uint32_t   seed);
 
     // Returns the seed used by the sampler if applicable, LLAMA_DEFAULT_SEED otherwise
     LLAMA_API uint32_t llama_sampler_get_seed(const struct llama_sampler * smpl);

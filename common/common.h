@@ -239,6 +239,7 @@ struct common_params_sampling {
     float   min_p              = 0.05f;  // 0.0 = disabled
     float   xtc_probability    = 0.00f;  // 0.0 = disabled
     float   xtc_threshold      = 0.10f;  // > 0.5 disables XTC
+    float   adhd               = 0.00f;  // 0.0 = disabled, typical 0.3..1.0
     float   typ_p              = 1.00f;  // typical_p, 1.0 = disabled
     float   temp               = 0.80f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities
     float   dynatemp_range     = 0.00f;  // 0.0 = disabled
@@ -644,6 +645,8 @@ struct common_params {
     float    moe_diversity          = 0.0f;  // anti-redundancy MoE router penalty lambda >= 0.0 (0.0 = disabled)
     int32_t  moe_adaptive_k         = 0;     // override max active MoE experts per layer (0 = model default, 1..32)
     float    moe_adaptive_p         = 0.0f;  // cumulative router mass threshold in (0, 1) to prune excess tail experts (0.0 = disabled)
+
+    float    adhd                   = 0.0f;  // ADHD mode strength in [0.0, 2.0] (0.0 = disabled, typical 0.3..1.0)
 
     int32_t  mtp_beam_width         = 1;     // entropy-gated MTP lookahead beam width (1 = disabled, 2..4 = active)
     int32_t  mtp_beam_depth         = 2;     // MTP lookahead continuation tokens per candidate branch (1..4)

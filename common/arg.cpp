@@ -3236,6 +3236,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_ADAPTIVE_P"));
     add_opt(common_arg(
+        {"--adhd"}, "F",
+        string_format("enable ADHD inference mode: soft KV working-memory fog + hyperfocus anchor, MoE router drift, and associative tangent sampler in [0.0, 2.0] (default: %.2f; 0.0 = disabled, typical 0.3..1.0)", params.adhd),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 2.0f) {
+                throw std::invalid_argument("adhd must be in [0.0, 2.0]");
+            }
+            params.adhd = v;
+            params.sampling.adhd = v;
+        }
+    ).set_env("LLAMA_ARG_ADHD"));
+    add_opt(common_arg(
         {"--mtp-beam-width"}, "N",
         string_format("entropy-gated MTP lookahead beam width, 1 = disabled, 2..4 = active (default: %d)", params.mtp_beam_width),
         [](common_params & params, int value) {

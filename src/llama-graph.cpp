@@ -267,6 +267,58 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
+void llm_graph_input_adhd_moe::set_input(const llama_ubatch * ubatch) {
+    if (!noise || !noise->buffer) {
+        return;
+    }
+
+    const size_t n_elem = (size_t) ggml_nelements(noise);
+    if (state.size() != n_elem) {
+        state.assign(n_elem, 0.0f);
+    }
+
+    // prefill stays untouched so prompt comprehension remains crisp
+    if (ubatch->n_tokens != 1) {
+        std::vector<float> zeros(n_elem, 0.0f);
+        ggml_backend_tensor_set(noise, zeros.data(), 0, n_elem * sizeof(float));
+        return;
+    }
+
+    const float sigma = 0.40f * std::min(2.0f, strength);
+    const float decay = 0.70f;
+    const float innov = 0.71f * sigma;
+
+    uint32_t s = seed ^ (step * 0x9e3779b9u) ^ 0x27d4eb2du;
+    if (s == 0) {
+        s = 0x6d2b79f5u;
+    }
+    ++step;
+
+    auto next_u01 = [&s]() -> float {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return (float) ((s & 0x00ffffffu) + 1u) * (1.0f / 16777217.0f);
+    };
+
+    for (size_t i = 0; i < n_elem; i += 2) {
+        const float u1 = next_u01();
+        const float u2 = next_u01();
+        const float r  = std::sqrt(-2.0f * std::log(u1));
+        const float a  = 6.2831853f * u2;
+        state[i] = decay * state[i] + innov * (r * std::cos(a));
+        if (i + 1 < n_elem) {
+            state[i + 1] = decay * state[i + 1] + innov * (r * std::sin(a));
+        }
+    }
+
+    ggml_backend_tensor_set(noise, state.data(), 0, n_elem * sizeof(float));
+}
+
+bool llm_graph_input_adhd_moe::can_reuse(const llm_graph_params & params) {
+    return params.cparams.adhd == strength;
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -753,7 +805,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     // the mask is left unallocated when the graph only stores K/V without attending
     // (e.g. DFlash's KV-injection pass)
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
-        mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+        mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
     }
 }
 
@@ -775,7 +827,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
 void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
     mctx->set_input_k_idxs(self_k_idxs, ubatch);
 
-    mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
 }
 
 bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
@@ -833,12 +885,12 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
 
     // leave unallocated when the top-k layers use the indexer mask
     if (self_attn_mask_mla.raw->buffer) {
-        mctx->get_mla()->set_input_attn_mask(self_attn_mask_mla, ubatch, cparams.causal_attn);
+        mctx->get_mla()->set_input_attn_mask(self_attn_mask_mla, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
     }
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
 
-    mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn);
+    mctx->get_lid()->set_input_attn_mask(self_attn_mask_lid, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
 }
 
 bool llm_graph_input_attn_k_dsa::can_reuse(const llm_graph_params & params) {
@@ -888,7 +940,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -898,7 +950,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -938,14 +990,14 @@ void llm_graph_input_attn_k_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
     }
 
-    mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
 }
 
 bool llm_graph_input_attn_k_iswa::can_reuse(const llm_graph_params & params) {
@@ -1312,7 +1364,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
-    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1360,7 +1412,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
 
     // leave the mask unallocated if all attention layers have their own (e.g. glm5-next DSA)
     if (inp_attn->self_attn_mask.raw->buffer) {
-        mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+        mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1410,7 +1462,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
-        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1420,7 +1472,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
-        attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
+        attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1484,7 +1536,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
-        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
     }
 
     if (self_rel_pos->buffer) {
@@ -1498,7 +1550,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
-        attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
+        attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn, cparams.adhd, cparams.adhd_seed);
     }
 
     if (self_rel_pos_swa->buffer) {
@@ -2455,6 +2507,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (gate_inp_b) {
         logits = ggml_add(ctx0, logits, gate_inp_b);
         cb(logits, "ffn_moe_logits_biased", il);
+    }
+
+    if (cparams.adhd > 0.0f && selected_experts_in == nullptr && n_expert > 1 && il >= 0) {
+        if (t_adhd_moe_noise == nullptr) {
+            const int64_t n_rows = std::max<int64_t>(1, hparams.n_layer_all);
+            auto inp = std::make_unique<llm_graph_input_adhd_moe>(cparams.adhd, cparams.adhd_seed);
+            inp->noise = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_expert, n_rows);
+            ggml_set_input(inp->noise);
+            ggml_set_name(inp->noise, "adhd_moe_noise");
+            t_adhd_moe_noise = inp->noise;
+            res->add_input(std::move(inp));
+        }
+        if (t_adhd_moe_noise->ne[0] == n_expert) {
+            const int64_t row_idx = il % t_adhd_moe_noise->ne[1];
+            ggml_tensor * noise_il = ggml_view_2d(ctx0, t_adhd_moe_noise, n_expert, 1, t_adhd_moe_noise->nb[1], row_idx * t_adhd_moe_noise->nb[1]);
+            logits = ggml_add(ctx0, logits, noise_il);
+            cb(logits, "ffn_moe_logits_adhd", il);
+        }
     }
 
     ggml_tensor * probs = nullptr;

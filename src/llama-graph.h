@@ -185,6 +185,26 @@ public:
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
 };
 
+// per-layer AR(1) router logit perturbation for ADHD MoE restlessness (decode-only)
+class llm_graph_input_adhd_moe : public llm_graph_input_i {
+public:
+    llm_graph_input_adhd_moe(float strength, uint32_t seed)
+        : strength(strength), seed(seed) {}
+    virtual ~llm_graph_input_adhd_moe() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * noise = nullptr; // F32 [n_expert, n_layers]
+
+    const float    strength = 0.0f;
+    const uint32_t seed     = 0;
+
+    std::vector<float> state;
+    uint32_t           step = 0;
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
@@ -1009,6 +1029,7 @@ struct llm_graph_params {
             cparams.moe_diversity           == other.cparams.moe_diversity           &&
             cparams.moe_adaptive_k          == other.cparams.moe_adaptive_k          &&
             cparams.moe_adaptive_p          == other.cparams.moe_adaptive_p          &&
+            cparams.adhd                    == other.cparams.adhd                    &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1211,6 +1232,8 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+
+    mutable ggml_tensor * t_adhd_moe_noise = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;

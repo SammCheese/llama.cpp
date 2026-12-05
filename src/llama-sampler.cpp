@@ -17,6 +17,7 @@
 #include <ctime>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <stdexcept>
@@ -4288,6 +4289,417 @@ struct llama_sampler * llama_sampler_init_infill(const struct llama_vocab * voca
             /* .vocab = */ vocab,
             /* .buf0  = */ std::vector<char>(512),
             /* .buf1  = */ std::vector<char>(512),
+        }
+    );
+}
+
+// adhd
+
+enum llama_adhd_tok_flags : uint16_t {
+    LLAMA_ADHD_TOK_PIVOT_SENT   = 1 << 0,
+    LLAMA_ADHD_TOK_PIVOT_CLAUSE = 1 << 1,
+    LLAMA_ADHD_TOK_CONTENT      = 1 << 2,
+    LLAMA_ADHD_TOK_EOG          = 1 << 3,
+    LLAMA_ADHD_TOK_SENT_END     = 1 << 4,
+    LLAMA_ADHD_TOK_CLAUSE_BREAK = 1 << 5,
+    LLAMA_ADHD_TOK_OPEN_PAREN   = 1 << 6,
+    LLAMA_ADHD_TOK_CLOSE_PAREN  = 1 << 7,
+    LLAMA_ADHD_TOK_CONTROL      = 1 << 8,
+};
+
+struct llama_sampler_adhd {
+    const struct llama_vocab * vocab;
+    const float                strength;
+    const uint32_t             seed;
+          uint32_t             seed_cur;
+
+    std::vector<uint16_t>      tok_flags;
+    std::vector<uint8_t>       recent_counts;
+    ring_buffer<llama_token>   recent_ring;
+
+    uint32_t                   n_generated;
+    float                      boredom;
+    float                      focus_state;
+    float                      last_top1_p;
+    int32_t                    tangent_cooldown;
+    int32_t                    paren_depth;
+    bool                       after_sentence_end;
+    bool                       after_clause_break;
+
+    std::mt19937               rng;
+};
+
+static std::vector<uint16_t> llama_sampler_adhd_build_flags(const struct llama_vocab * vocab) {
+    const int32_t n_vocab = vocab->n_tokens();
+    std::vector<uint16_t> flags((size_t) std::max<int32_t>(0, n_vocab), 0);
+
+    static const char * k_sent_pivots[] = {
+        "wait", "actually", "oh", "speaking", "random", "anyway",
+        "hold", "sorry", "side", "hmm", "honestly", "fun",
+        "weirdly", "tangent", "unrelated", "whoa", "okay"
+    };
+
+    std::vector<char> buf(256);
+    for (int32_t id = 0; id < n_vocab; ++id) {
+        uint16_t f = 0;
+        if (vocab->is_eog(id)) {
+            f |= LLAMA_ADHD_TOK_EOG;
+            flags[id] = f;
+            continue;
+        }
+        if (vocab->is_control(id)) {
+            flags[id] = LLAMA_ADHD_TOK_CONTROL;
+            continue;
+        }
+
+        int len = vocab->token_to_piece(id, buf.data(), (int) buf.size(), 0, false);
+        if (len < 0) {
+            buf.resize((size_t) (-len));
+            len = vocab->token_to_piece(id, buf.data(), (int) buf.size(), 0, false);
+        }
+        if (len <= 0) {
+            flags[id] = LLAMA_ADHD_TOK_CONTROL;
+            continue;
+        }
+
+        std::string_view sv(buf.data(), (size_t) len);
+
+        // paren tracking
+        for (char c : sv) {
+            if (c == '(') {
+                f |= LLAMA_ADHD_TOK_OPEN_PAREN;
+            } else if (c == ')') {
+                f |= LLAMA_ADHD_TOK_CLOSE_PAREN;
+            }
+        }
+
+        // boundary detection from last non-space char
+        int last_non_ws = len - 1;
+        while (last_non_ws >= 0 && (sv[last_non_ws] == ' ' || sv[last_non_ws] == '\t' || sv[last_non_ws] == '\r')) {
+            --last_non_ws;
+        }
+        if (sv.back() == '\n') {
+            f |= LLAMA_ADHD_TOK_SENT_END;
+        } else if (last_non_ws >= 0) {
+            const char lc = sv[last_non_ws];
+            if (lc == '.' || lc == '!' || lc == '?') {
+                // skip numeric decimals like "3."
+                const bool prev_digit = last_non_ws > 0 && sv[last_non_ws - 1] >= '0' && sv[last_non_ws - 1] <= '9';
+                if (!prev_digit) {
+                    f |= LLAMA_ADHD_TOK_SENT_END;
+                }
+            } else if (lc == ',' || lc == ';' || lc == ':' || lc == ')') {
+                f |= LLAMA_ADHD_TOK_CLAUSE_BREAK;
+            }
+        }
+
+        // clause-level parenthetical / dash pivots (including UTF-8 emdash 0xE2 0x80 0x94)
+        if (sv == " (" || sv == " --" || sv == " -" || sv == " ..." ||
+            sv == " \xe2\x80\x94" || sv == "\xe2\x80\x94") {
+            f |= LLAMA_ADHD_TOK_PIVOT_CLAUSE;
+        }
+
+        // sentence-level conversational pivots and content-word flag
+        const bool lead_space = (sv[0] == ' ');
+        std::string_view word = lead_space ? sv.substr(1) : sv;
+        if (!word.empty()) {
+            bool all_alpha = true;
+            std::string lower;
+            lower.reserve(word.size());
+            for (char c : word) {
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                    lower.push_back((c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c);
+                } else {
+                    all_alpha = false;
+                    break;
+                }
+            }
+            if (all_alpha) {
+                if (lead_space && word.size() >= 4) {
+                    f |= LLAMA_ADHD_TOK_CONTENT;
+                }
+                if (word[0] >= 'A' && word[0] <= 'Z') {
+                    for (const char * p : k_sent_pivots) {
+                        if (lower == p) {
+                            f |= LLAMA_ADHD_TOK_PIVOT_SENT;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        flags[id] = f;
+    }
+
+    return flags;
+}
+
+static const char * llama_sampler_adhd_name(const struct llama_sampler * /*smpl*/) {
+    return "adhd";
+}
+
+static void llama_sampler_adhd_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_adhd *) smpl->ctx;
+    ++ctx->n_generated;
+
+    const float s = ctx->strength;
+    if (ctx->last_top1_p > 0.55f) {
+        ctx->boredom = std::min(1.0f, ctx->boredom + 0.10f * (0.6f + 0.5f * s));
+    } else if (ctx->last_top1_p < 0.25f) {
+        ctx->boredom *= 0.72f;
+    } else {
+        ctx->boredom = std::min(1.0f, ctx->boredom + 0.02f * s);
+    }
+
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+    ctx->focus_state = std::clamp(0.90f * ctx->focus_state + 0.42f * ndist(ctx->rng), -1.0f, 1.0f);
+
+    uint16_t f = 0;
+    if (token >= 0 && (size_t) token < ctx->tok_flags.size()) {
+        f = ctx->tok_flags[token];
+    }
+
+    if (f & LLAMA_ADHD_TOK_OPEN_PAREN) {
+        ++ctx->paren_depth;
+    }
+    if (f & LLAMA_ADHD_TOK_CLOSE_PAREN) {
+        ctx->paren_depth = std::max(0, ctx->paren_depth - 1);
+    }
+
+    ctx->after_sentence_end = (f & LLAMA_ADHD_TOK_SENT_END) != 0;
+    ctx->after_clause_break = (f & LLAMA_ADHD_TOK_CLAUSE_BREAK) != 0;
+
+    if (f & (LLAMA_ADHD_TOK_PIVOT_SENT | LLAMA_ADHD_TOK_PIVOT_CLAUSE)) {
+        ctx->boredom *= 0.30f;
+        const int32_t base_cd = std::max<int32_t>(6, (int32_t) (22.0f - 9.0f * std::min(s, 1.5f)));
+        ctx->tangent_cooldown = base_cd + (int32_t) (ctx->rng() % 10);
+    } else if (ctx->tangent_cooldown > 0) {
+        --ctx->tangent_cooldown;
+    }
+
+    if (f & LLAMA_ADHD_TOK_CONTENT) {
+        if (ctx->recent_ring.size() == ctx->recent_ring.capacity) {
+            const llama_token old = ctx->recent_ring.front();
+            if (old >= 0 && (size_t) old < ctx->recent_counts.size() && ctx->recent_counts[old] > 0) {
+                --ctx->recent_counts[old];
+            }
+        }
+        ctx->recent_ring.push_back(token);
+        if (ctx->recent_counts[token] < 255) {
+            ++ctx->recent_counts[token];
+        }
+    }
+}
+
+static void llama_sampler_adhd_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_adhd *) smpl->ctx;
+    if (cur_p->size <= 1 || ctx->strength <= 0.0f) {
+        return;
+    }
+
+    const float s = ctx->strength;
+
+    // single pass: find max logit and log-sum-exp for predictability tracking
+    float max_logit = -INFINITY;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        if (cur_p->data[i].logit > max_logit) {
+            max_logit = cur_p->data[i].logit;
+        }
+    }
+    if (!std::isfinite(max_logit)) {
+        return;
+    }
+
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float l = cur_p->data[i].logit;
+        if (l > max_logit - 20.0f) {
+            sum_exp += std::exp((double) (l - max_logit));
+        }
+    }
+    ctx->last_top1_p = sum_exp > 0.0 ? (float) (1.0 / sum_exp) : 1.0f;
+
+    // dynamic focus-wave temperature: hyperfocus sharpens slightly, boredom warms up
+    const float temp_mult = std::clamp(1.0f + s * (0.45f * ctx->boredom - 0.20f * ctx->focus_state), 0.72f, 1.75f);
+    const float inv_temp  = 1.0f / temp_mult;
+
+    // boundary-gated tangent nudges (lifts plausible pivots competitively close to max_logit so min_p keeps them)
+    std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+    bool     nudge_sent    = false;
+    bool     nudge_clause  = false;
+    float    sent_floor    = -INFINITY;
+    float    clause_floor  = -INFINITY;
+    uint32_t pivot_mask    = ctx->rng();
+
+    if (ctx->tangent_cooldown <= 0 && ctx->n_generated >= 4) {
+        if (ctx->after_sentence_end) {
+            const float p_trig = std::clamp(0.32f * s * (0.40f + 1.10f * ctx->boredom), 0.0f, 0.85f);
+            if (udist(ctx->rng) < p_trig) {
+                nudge_sent = true;
+                // bring a random subset of plausible sentence pivots near max_logit
+                sent_floor = max_logit - std::max(-0.4f, 1.9f - 1.55f * std::min(s, 1.5f) - 0.5f * ctx->boredom);
+                const int32_t base_cd = std::max<int32_t>(6, (int32_t) (20.0f - 8.0f * std::min(s, 1.5f)));
+                ctx->tangent_cooldown = base_cd + (int32_t) (ctx->rng() % 10);
+            }
+        } else if (ctx->after_clause_break && ctx->paren_depth == 0) {
+            const float p_trig = std::clamp(0.26f * s * (0.35f + ctx->boredom), 0.0f, 0.75f);
+            if (udist(ctx->rng) < p_trig) {
+                nudge_clause = true;
+                clause_floor = max_logit - std::max(-0.2f, 1.6f - 1.35f * std::min(s, 1.5f) - 0.4f * ctx->boredom);
+                const int32_t base_cd = std::max<int32_t>(6, (int32_t) (16.0f - 6.0f * std::min(s, 1.5f)));
+                ctx->tangent_cooldown = base_cd + (int32_t) (ctx->rng() % 10);
+            }
+        }
+    }
+
+    const float jitter_std  = 0.28f * s * (0.25f + 0.75f * ctx->boredom);
+    const float novelty_pen = 0.45f * s * (0.5f + 0.5f * ctx->boredom);
+    const uint32_t eog_win  = (uint32_t) (100.0f * std::min(s, 1.5f));
+    const float eog_pen     = (eog_win > 0 && ctx->n_generated < eog_win && ctx->boredom < 0.80f)
+        ? 1.5f * s * (1.0f - (float) ctx->n_generated / (float) eog_win)
+        : 0.0f;
+
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+    const size_t n_flags = ctx->tok_flags.size();
+
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float orig = cur_p->data[i].logit;
+        if (!std::isfinite(orig)) {
+            continue;
+        }
+
+        const llama_token id = cur_p->data[i].id;
+        const uint16_t f = (id >= 0 && (size_t) id < n_flags) ? ctx->tok_flags[id] : 0;
+
+        // never warm up or jitter control tokens so chat tags cannot leak mid-sentence
+        if (f & LLAMA_ADHD_TOK_CONTROL) {
+            continue;
+        }
+
+        float l = max_logit + (orig - max_logit) * inv_temp;
+
+        if (jitter_std > 0.0f && orig >= max_logit - 5.0f) {
+            l += jitter_std * ndist(ctx->rng);
+        }
+
+        if ((f & LLAMA_ADHD_TOK_CONTENT) && ctx->recent_counts[id] > 0) {
+            l -= novelty_pen;
+        }
+
+        if (nudge_sent && (f & LLAMA_ADHD_TOK_PIVOT_SENT) && orig >= max_logit - 10.5f) {
+            // randomly pick ~1/2 of capitalized pivot words per trigger for variety
+            if (((((uint32_t) id * 2654435761u) ^ pivot_mask) & 1u) == 0u) {
+                const float lifted = sent_floor + 0.40f * udist(ctx->rng);
+                if (l < lifted) {
+                    l = lifted;
+                }
+            }
+        }
+
+        if (nudge_clause && (f & LLAMA_ADHD_TOK_PIVOT_CLAUSE) && orig >= max_logit - 9.5f) {
+            const float lifted = clause_floor + 0.30f * udist(ctx->rng);
+            if (l < lifted) {
+                l = lifted;
+            }
+        }
+
+        if (eog_pen > 0.0f && (f & LLAMA_ADHD_TOK_EOG)) {
+            l -= eog_pen;
+        }
+
+        cur_p->data[i].logit = l;
+    }
+
+    cur_p->sorted = false;
+}
+
+static void llama_sampler_adhd_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_adhd *) smpl->ctx;
+    ctx->seed_cur = get_rng_seed(ctx->seed);
+    ctx->rng.seed(ctx->seed_cur);
+    std::fill(ctx->recent_counts.begin(), ctx->recent_counts.end(), 0);
+    ctx->recent_ring.clear();
+    ctx->n_generated        = 0;
+    ctx->boredom            = 0.0f;
+    ctx->focus_state        = 0.0f;
+    ctx->last_top1_p        = 0.5f;
+    ctx->tangent_cooldown   = 4;
+    ctx->paren_depth        = 0;
+    ctx->after_sentence_end = false;
+    ctx->after_clause_break = false;
+}
+
+static struct llama_sampler * llama_sampler_adhd_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_adhd *) smpl->ctx;
+    auto * result = llama_sampler_init_adhd(ctx->vocab, ctx->strength, ctx->seed);
+    auto * dst = (llama_sampler_adhd *) result->ctx;
+    dst->seed_cur           = ctx->seed_cur;
+    dst->recent_counts      = ctx->recent_counts;
+    dst->recent_ring        = ctx->recent_ring;
+    dst->n_generated        = ctx->n_generated;
+    dst->boredom            = ctx->boredom;
+    dst->focus_state        = ctx->focus_state;
+    dst->last_top1_p        = ctx->last_top1_p;
+    dst->tangent_cooldown   = ctx->tangent_cooldown;
+    dst->paren_depth        = ctx->paren_depth;
+    dst->after_sentence_end = ctx->after_sentence_end;
+    dst->after_clause_break = ctx->after_clause_break;
+    dst->rng                = ctx->rng;
+    return result;
+}
+
+static void llama_sampler_adhd_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_adhd *) smpl->ctx;
+}
+
+static struct llama_sampler_i llama_sampler_adhd_i = {
+    /* .name              = */ llama_sampler_adhd_name,
+    /* .accept            = */ llama_sampler_adhd_accept,
+    /* .apply             = */ llama_sampler_adhd_apply,
+    /* .reset             = */ llama_sampler_adhd_reset,
+    /* .clone             = */ llama_sampler_adhd_clone,
+    /* .free              = */ llama_sampler_adhd_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ nullptr,
+};
+
+struct llama_sampler * llama_sampler_init_adhd(
+        const struct llama_vocab * vocab,
+                           float   strength,
+                        uint32_t   seed) {
+    if (vocab == nullptr || strength <= 0.0f) {
+        return llama_sampler_init_empty("?adhd");
+    }
+
+    const float clamped = std::clamp(strength, 0.0f, 2.0f);
+    const uint32_t seed_cur = get_rng_seed(seed);
+    auto flags = llama_sampler_adhd_build_flags(vocab);
+    const size_t n_vocab = flags.size();
+
+    return llama_sampler_init(
+        /* .iface = */ &llama_sampler_adhd_i,
+        /* .ctx   = */ new llama_sampler_adhd {
+            /* .vocab              = */ vocab,
+            /* .strength           = */ clamped,
+            /* .seed               = */ seed,
+            /* .seed_cur           = */ seed_cur,
+            /* .tok_flags          = */ std::move(flags),
+            /* .recent_counts      = */ std::vector<uint8_t>(n_vocab, 0),
+            /* .recent_ring        = */ ring_buffer<llama_token>(64),
+            /* .n_generated        = */ 0,
+            /* .boredom            = */ 0.0f,
+            /* .focus_state        = */ 0.0f,
+            /* .last_top1_p        = */ 0.5f,
+            /* .tangent_cooldown   = */ 4,
+            /* .paren_depth        = */ 0,
+            /* .after_sentence_end = */ false,
+            /* .after_clause_break = */ false,
+            /* .rng                = */ std::mt19937(seed_cur),
         }
     );
 }

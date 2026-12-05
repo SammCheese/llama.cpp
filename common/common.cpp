@@ -1823,6 +1823,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_adaptive_k         = params.moe_adaptive_k;
     cparams.moe_adaptive_p         = params.moe_adaptive_p;
 
+    cparams.adhd                   = params.adhd;
+    cparams.adhd_seed              = params.sampling.seed;
+
     return cparams;
 }
 

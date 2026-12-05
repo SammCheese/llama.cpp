@@ -1937,7 +1937,17 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    float    adhd;
+    uint32_t adhd_seed;
 };
+
+static inline uint32_t adhd_hash(uint32_t x) {
+    x += 0x9e3779b9u;
+    x = (x ^ (x >> 16)) * 0x85ebca6bu;
+    x = (x ^ (x >> 13)) * 0xc2b2ae35u;
+    return x ^ (x >> 16);
+}
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
@@ -2001,6 +2011,18 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
 
             const uint64_t idst = n_kv*i;
+
+            // ADHD soft working-memory fog and drifting hyperfocus anchor (decode-only, sinks and local window stay intact)
+            const bool use_adhd = !alibi && args.adhd > 0.0f && ubatch->n_tokens == 1 && p1 > 18;
+            const uint32_t adhd_fog_epoch = use_adhd ? (uint32_t) (p1 / 8) : 0u;
+            const uint32_t adhd_foc_epoch = use_adhd ? (uint32_t) (p1 / 22) : 0u;
+            const int32_t  adhd_anc_span  = use_adhd ? (p1 - 19) : 0;
+            const llama_pos adhd_p_anchor = adhd_anc_span > 0
+                ? 8 + (llama_pos) (adhd_hash(args.adhd_seed ^ ((uint32_t) seq_id * 0x27d4eb2du) ^ (adhd_foc_epoch * 0x165667b1u)) % (uint32_t) adhd_anc_span)
+                : -1;
+            const float adhd_time_phase = use_adhd
+                ? (float) (adhd_hash(args.adhd_seed ^ (adhd_fog_epoch * 0x9e3779b1u)) & 0xffffu) * (6.2831853f / 65536.0f)
+                : 0.0f;
 
             // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
             // the only cells that could change are the ones that are with similar positions as the
@@ -2100,6 +2122,23 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 if (alibi) {
                     data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                } else if (use_adhd && p0 >= 8 && p1 - p0 > 10) {
+                    float bias = 0.0f;
+                    if (adhd_p_anchor >= 0 && p0 >= adhd_p_anchor && p0 < adhd_p_anchor + 6) {
+                        bias += std::min(3.8f, 2.2f * args.adhd);
+                    } else {
+                        const uint32_t chunk = (uint32_t) (p0 / 5);
+                        const uint32_t h = adhd_hash(args.adhd_seed ^ ((uint32_t) seq_id * 0x9e3779b9u) ^ (adhd_fog_epoch * 0x85ebca6bu) ^ (chunk * 0xc2b2ae35u));
+                        const float u = (float) (h & 0xffffu) * (1.0f / 65536.0f);
+                        const float fog_p = std::min(0.55f, 0.35f * args.adhd);
+                        if (u < fog_p * 0.30f) {
+                            bias -= std::min(7.5f, 4.5f * args.adhd);
+                        } else if (u < fog_p) {
+                            bias -= std::min(5.0f, 2.2f * args.adhd);
+                        }
+                        bias += 0.45f * std::min(1.5f, args.adhd) * std::sin(0.08f * (float) (p1 - p0) + adhd_time_phase);
+                    }
+                    data[idst + c] = llama_cast<T>(bias);
                 } else {
                     data[idst + c] = mask_keep;
                 }
@@ -2151,7 +2190,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd, uint32_t adhd_seed) const {
     const auto & vis_ranges = other ? other->seq_vis_ranges : seq_vis_ranges;
 
     // fill the cell rows of each slice
@@ -2213,6 +2252,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.adhd             =*/ adhd,
+            /*.adhd_seed        =*/ adhd_seed,
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -3498,8 +3539,8 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
-void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd, uint32_t adhd_seed) const {
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, adhd, adhd_seed);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

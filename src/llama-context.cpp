@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <random>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -375,6 +376,9 @@ llama_context::llama_context(
     cparams.moe_diversity          = params.moe_diversity;
     cparams.moe_adaptive_k         = params.moe_adaptive_k;
     cparams.moe_adaptive_p         = params.moe_adaptive_p;
+
+    cparams.adhd                   = std::clamp(params.adhd, 0.0f, 2.0f);
+    cparams.adhd_seed              = params.adhd_seed == LLAMA_DEFAULT_SEED ? (uint32_t) std::random_device{}() : params.adhd_seed;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -3328,6 +3332,10 @@ uint32_t llama_context::graph_max_nodes() const {
         res += model.hparams.n_layer_all * per_layer;
     }
 
+    if (cparams.adhd > 0.0f && model.hparams.n_expert > 1) {
+        res += model.hparams.n_layer_all * 4u + 8u;
+    }
+
     if (cparams.training) {
         res *= 4;
     }
@@ -4882,6 +4890,8 @@ llama_context_params llama_context_default_params() {
         /*.moe_diversity               =*/ 0.0f,
         /*.moe_adaptive_k              =*/ 0,
         /*.moe_adaptive_p              =*/ 0.0f,
+        /*.adhd                        =*/ 0.0f,
+        /*.adhd_seed                   =*/ LLAMA_DEFAULT_SEED,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

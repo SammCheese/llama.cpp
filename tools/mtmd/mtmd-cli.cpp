@@ -159,8 +159,11 @@ struct mtmd_cli_context {
     void init_vision_context(common_params & params) {
         const char * mmproj_path = params.mmproj.path.c_str();
         mtmd_context_params mparams = mtmd_context_params_default();
-        mparams.use_gpu          = params.mmproj_use_gpu;
-        mparams.device           = params.mmproj_device;
+        mparams.use_gpu               = params.mmproj_use_gpu;
+        mparams.device                = params.mmproj_device;
+        mparams.n_gpu_layers          = params.mmproj_n_gpu_layers;
+        mparams.tensor_buft_overrides = params.mmproj_tensor_buft_overrides.empty() ? nullptr : params.mmproj_tensor_buft_overrides.data();
+        mparams.stream                = params.mmproj_stream;
         mparams.print_timings    = true;
         mparams.n_threads        = params.cpuparams.n_threads;
         mparams.flash_attn_type  = params.flash_attn_type;

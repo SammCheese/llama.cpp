@@ -64,7 +64,13 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data,
+                             bool op_offload, bool release_compute_after_encode) :
+        sched_max_nodes(max_nodes),
+        sched_cb_eval(cb_eval),
+        sched_cb_eval_user_data(cb_eval_user_data),
+        op_offload(op_offload),
+        release_compute_after_encode(release_compute_after_encode) {
     threadpool = mtmd_threadpool_init(n_threads);
 
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -99,9 +105,22 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
     ptrs.push_back(backend_cpu);
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
-    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, op_offload));
     if (cb_eval != nullptr) {
         ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+    }
+}
+
+void mtmd_backends::release_compute() {
+    if (!sched) {
+        return;
+    }
+    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), sched_max_nodes, false, op_offload));
+    if (sched_cb_eval != nullptr) {
+        ggml_backend_sched_set_eval_callback(sched.get(), sched_cb_eval, sched_cb_eval_user_data);
+    }
+    if (sched_ref != nullptr) {
+        *sched_ref = sched.get();
     }
 }
 
@@ -640,6 +659,18 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             return false;
         }
     }
+
+    // release temporary GPU compute buffers after the outermost encode() finishes
+    struct compute_release_guard {
+        mtmd_backends & b;
+        compute_release_guard(mtmd_backends & b) : b(b) { ++b.encode_depth; }
+        ~compute_release_guard() {
+            --b.encode_depth;
+            if (b.encode_depth == 0 && b.release_compute_after_encode) {
+                b.release_compute();
+            }
+        }
+    } release_guard(backends);
 
     // build the inference graph
     ggml_backend_sched_reset(backends.sched.get());

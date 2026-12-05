@@ -659,6 +659,9 @@ struct common_params {
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    int32_t mmproj_n_gpu_layers = -1;           // < 0: all GPU (or 0 when mmproj_stream), 0: all host, > 0: first N blocks on GPU
+    bool mmproj_stream = false;                 // stream host-resident mmproj layers onto GPU per block and release compute buffers when idle
+    std::vector<llama_model_tensor_buft_override> mmproj_tensor_buft_overrides;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;

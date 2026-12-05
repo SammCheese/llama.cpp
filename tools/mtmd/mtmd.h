@@ -133,6 +133,18 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // partial GPU offloading for mmproj weights:
+    //  < 0 : offload all layers to GPU when use_gpu is true (default), or 0 when stream is true
+    //  = 0 : keep all layers on host
+    //  > 0 : offload layers [0..n_gpu_layers-1] to GPU, keep remaining layers on host
+    int32_t n_gpu_layers;
+
+    // null-terminated array of regex tensor buffer type overrides (same format as llama_model_params)
+    const struct llama_model_tensor_buft_override * tensor_buft_overrides;
+
+    // stream host-resident mmproj layers onto GPU one block at a time and release GPU compute buffers when idle
+    bool stream;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

@@ -1157,9 +1157,10 @@ struct mtmd_model {
     bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
 
     // weights
-    ggml_context_ptr        ctx_data;
-    ggml_backend_buffer_ptr buf;
+    std::vector<ggml_context_ptr>        ctxs_data;
+    std::vector<ggml_backend_buffer_ptr> bufs;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
+    bool                                 has_host_weights = false;
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;
@@ -1611,8 +1612,21 @@ struct mtmd_models {
     std::unique_ptr<mtmd_model> gen_a;
 };
 
-// the weights are allocated in buft, throws on error
-mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, ggml_backend_buffer_type_t buft);
+struct llama_model_tensor_buft_override;
+
+struct mtmd_model_buft_policy {
+    ggml_backend_buffer_type_t gpu_buft  = nullptr; // accelerator buffer type (nullptr = CPU only)
+    ggml_backend_buffer_type_t host_buft = nullptr; // preferred host buffer type (CPU or pinned host)
+    ggml_backend_buffer_type_t cpu_buft  = nullptr; // fallback plain CPU buffer type
+    int32_t n_gpu_layers = -1;                      // < 0: all GPU, 0: all host, > 0: layers [0..n-1] on GPU
+    const struct llama_model_tensor_buft_override * tensor_buft_overrides = nullptr;
+};
+
+// extract transformer block index from tensor name (e.g. "v.blk.12.attn_q.weight" -> 12), or -1 if not a block tensor
+int mtmd_tensor_layer_idx(const char * name);
+
+// the weights are allocated according to policy, throws on error
+mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, const mtmd_model_buft_policy & policy);
 
 struct mtmd_model_caps {
     bool has_vision;

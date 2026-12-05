@@ -7,6 +7,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "gguf.h"
+#include "llama.h"
 
 #include <algorithm>
 #include <cassert>
@@ -16,6 +17,7 @@
 #include <fstream>
 #include <map>
 #include <random>
+#include <regex>
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
@@ -1479,10 +1481,11 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, const mtmd_model_buft_policy & policy, bool no_alloc) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
+        std::vector<ggml_tensor *> data_tensors_to_load;
 
         auto fin = open_ifstream_binary(fname);
         if (!fin) {
@@ -1500,16 +1503,62 @@ struct mtmd_model_loader {
             tensor_offset[name] = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), i);
         }
 
-        // create data context
-        struct ggml_init_params params = {
-            /*.mem_size =*/ static_cast<size_t>(gguf_get_n_tensors(ctx_gguf.get()) + 1) * ggml_tensor_overhead(),
-            /*.mem_buffer =*/ NULL,
-            /*.no_alloc =*/ true,
-        };
-        model.ctx_data.reset(ggml_init(params));
-        if (!model.ctx_data) {
-            throw std::runtime_error(mtmd_format("%s: failed to init ggml context\n", __func__));
+        // compile regex overrides once
+        std::vector<std::pair<std::regex, ggml_backend_buffer_type_t>> compiled_overrides;
+        if (policy.tensor_buft_overrides) {
+            for (const auto * ov = policy.tensor_buft_overrides; ov->pattern != nullptr; ++ov) {
+                if (ov->buft != nullptr) {
+                    compiled_overrides.emplace_back(std::regex(ov->pattern), ov->buft);
+                }
+            }
         }
+
+        // one ggml_context per distinct target buffer type
+        struct buft_bucket {
+            ggml_backend_buffer_type_t buft;
+            ggml_context_ptr ctx;
+        };
+        std::vector<buft_bucket> buckets;
+        const size_t n_meta_tensors = (size_t) gguf_get_n_tensors(ctx_gguf.get()) + 1;
+
+        auto get_bucket_ctx = [&](ggml_backend_buffer_type_t target_buft) -> ggml_context * {
+            for (auto & b : buckets) {
+                if (b.buft == target_buft) {
+                    return b.ctx.get();
+                }
+            }
+            struct ggml_init_params params = {
+                /*.mem_size   =*/ n_meta_tensors * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr ctx(ggml_init(params));
+            if (!ctx) {
+                throw std::runtime_error(mtmd_format("%s: failed to init ggml context\n", __func__));
+            }
+            ggml_context * raw = ctx.get();
+            buckets.push_back({ target_buft, std::move(ctx) });
+            return raw;
+        };
+
+        auto select_buft = [&](const std::string & name) -> ggml_backend_buffer_type_t {
+            for (const auto & ov : compiled_overrides) {
+                if (std::regex_search(name, ov.first)) {
+                    return ov.second;
+                }
+            }
+            if (!policy.gpu_buft) {
+                return policy.host_buft;
+            }
+            const int il = mtmd_tensor_layer_idx(name.c_str());
+            if (il >= 0) {
+                if (policy.n_gpu_layers < 0 || il < policy.n_gpu_layers) {
+                    return policy.gpu_buft;
+                }
+                return policy.host_buft;
+            }
+            return policy.n_gpu_layers == 0 ? policy.host_buft : policy.gpu_buft;
+        };
 
         // helper function
         std::unordered_set<std::string> loaded_tensor_names;
@@ -1523,13 +1572,14 @@ struct mtmd_model_loader {
                 throw std::runtime_error(mtmd_format("%s: unable to find tensor %s\n", __func__, name.c_str()));
             }
             if (cur) {
-                tensors_to_load.push_back(cur);
-                ggml_tensor * data_tensor = ggml_dup_tensor(model.ctx_data.get(), cur);
+                ggml_backend_buffer_type_t target_buft = select_buft(name);
+                ggml_context * target_ctx = get_bucket_ctx(target_buft);
+                ggml_tensor * data_tensor = ggml_dup_tensor(target_ctx, cur);
                 ggml_set_name(data_tensor, cur->name);
                 loaded_tensor_names.insert(name);
+                tensors_to_load.push_back(cur);
+                data_tensors_to_load.push_back(data_tensor);
                 cur = data_tensor;
-                // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
             }
             return cur;
         };
@@ -4436,19 +4486,53 @@ struct mtmd_model_loader {
 
             // compute total tensor data size for progress reporting
             size_t total_data_size = 0;
-            for (auto & t : tensors_to_load) {
-                total_data_size += ggml_nbytes(t);
+            for (auto * cur : data_tensors_to_load) {
+                total_data_size += ggml_nbytes(cur);
             }
 
-            // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            // alloc memory per target buffer type (fallback to plain CPU if pinned host alloc fails)
+            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            for (auto & b : buckets) {
+                ggml_backend_buffer_type_t actual_buft = b.buft;
+                ggml_backend_buffer_t raw_buf = ggml_backend_alloc_ctx_tensors_from_buft(b.ctx.get(), actual_buft);
+                if (!raw_buf && policy.cpu_buft && actual_buft != policy.cpu_buft && ggml_backend_buft_is_host(actual_buft)) {
+                    LOG_WRN("%s: failed to allocate %s buffer, falling back to %s\n",
+                            __func__, ggml_backend_buft_name(actual_buft), ggml_backend_buft_name(policy.cpu_buft));
+                    actual_buft = policy.cpu_buft;
+                    raw_buf = ggml_backend_alloc_ctx_tensors_from_buft(b.ctx.get(), actual_buft);
+                }
+                if (!raw_buf) {
+                    throw std::runtime_error(mtmd_format("%s: failed to allocate %s buffer for mmproj\n",
+                            __func__, ggml_backend_buft_name(actual_buft)));
+                }
+                ggml_backend_buffer_set_usage(raw_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+                const bool is_host = ggml_backend_buft_is_host(actual_buft);
+                model.has_host_weights |= is_host;
+
+                const size_t buf_size = ggml_backend_buffer_get_size(raw_buf);
+                ggml_backend_dev_t mem_dev = is_host ? cpu_dev : ggml_backend_buft_get_device(actual_buft);
+                if (!mem_dev) {
+                    mem_dev = cpu_dev;
+                }
+                model.mem_weights[mem_dev] += buf_size;
+
+                if (!no_alloc) {
+                    LOG_INF("%s: %10s model buffer size = %8.2f MiB\n",
+                            __func__, ggml_backend_buft_name(actual_buft), buf_size / 1024.0 / 1024.0);
+                }
+
+                model.ctxs_data.push_back(std::move(b.ctx));
+                model.bufs.emplace_back(raw_buf);
+            }
+
             // read the weight from file
             if (!no_alloc) {
                 size_t data_loaded = 0;
-                for (auto & t : tensors_to_load) {
-                    ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-                    GGML_ASSERT(cur && "tensor not found in ctx_data");
+                for (size_t ti = 0; ti < tensors_to_load.size(); ++ti) {
+                    ggml_tensor * t   = tensors_to_load[ti];
+                    ggml_tensor * cur = data_tensors_to_load[ti];
+                    GGML_ASSERT(cur && cur->buffer && "tensor not allocated");
                     auto it_off = tensor_offset.find(t->name);
                     GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
                     const size_t offset = it_off->second;
@@ -4457,8 +4541,8 @@ struct mtmd_model_loader {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
-                        // for the CPU and Metal backend, we can read directly into the tensor
+                    if (ggml_backend_buffer_is_host(cur->buffer)) {
+                        // for host buffers (CPU, CUDA_Host, Metal), read directly into tensor memory
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
                         // read into a temporary buffer first, then copy to device memory
@@ -4637,7 +4721,30 @@ struct mtmd_model_loader {
 // loading
 //
 
-mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, ggml_backend_buffer_type_t buft) {
+int mtmd_tensor_layer_idx(const char * name) {
+    if (!name) {
+        return -1;
+    }
+    const char * p = std::strstr(name, ".blk.");
+    if (p) {
+        p += 5;
+    } else if (std::strncmp(name, "blk.", 4) == 0) {
+        p = name + 4;
+    } else {
+        return -1;
+    }
+    if (*p < '0' || *p > '9') {
+        return -1;
+    }
+    int idx = 0;
+    while (*p >= '0' && *p <= '9') {
+        idx = idx * 10 + (*p - '0');
+        ++p;
+    }
+    return (*p == '.' || *p == '\0') ? idx : -1;
+}
+
+mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, const mtmd_model_buft_policy & policy) {
     mtmd_model_loader loader(fname,
         /* skip_tensors */ false,
         params.progress_callback,
@@ -4648,7 +4755,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, policy, params.no_alloc);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));

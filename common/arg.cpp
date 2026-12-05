@@ -978,6 +978,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.speculative.draft.tensor_buft_overrides.push_back({nullptr, nullptr});
     }
 
+    if (!params.mmproj_tensor_buft_overrides.empty()) {
+        params.mmproj_tensor_buft_overrides.push_back({nullptr, nullptr});
+    }
+
     if (!params.chat_template.empty() && !common_chat_verify_template(params.chat_template, params.use_jinja)) {
         throw std::runtime_error(string_format(
             "error: the supplied chat template is not supported: %s%s\n",
@@ -2628,6 +2632,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_use_gpu = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
+    add_opt(common_arg(
+        {"--mmproj-gpu-layers"}, "N",
+        string_format("number of multimodal projector layers to offload to GPU (-1 = all, 0 = none, default: %d)", params.mmproj_n_gpu_layers),
+        [](common_params & params, int value) {
+            params.mmproj_n_gpu_layers = value;
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_GPU_LAYERS"));
+    add_opt(common_arg(
+        {"--mmproj-ot", "--mmproj-override-tensor"}, "<tensor name pattern>=<buffer type>,...",
+        "override multimodal projector tensor buffer types (same syntax as -ot, e.g. \"v\\.position_embd=CPU\")",
+        [](common_params & params, const std::string & value) {
+            parse_tensor_buffer_overrides(value, params.mmproj_tensor_buft_overrides);
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_TENSOR_OVERRIDE"));
+    add_opt(common_arg(
+        {"--mmproj-stream"},
+        {"--no-mmproj-stream"},
+        string_format("stream host-resident mmproj layers onto GPU one block at a time and release GPU compute buffers when idle (default: %s)", params.mmproj_stream ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_stream = value;
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_STREAM"));
     add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",

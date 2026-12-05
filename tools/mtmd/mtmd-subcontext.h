@@ -46,10 +46,22 @@ struct mtmd_backends {
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
 
+    int                              sched_max_nodes              = 0;
+    ggml_backend_sched_eval_callback sched_cb_eval                = nullptr;
+    void *                           sched_cb_eval_user_data      = nullptr;
+    bool                             op_offload                   = true;
+    bool                             release_compute_after_encode = false;
+    int                              encode_depth                 = 0;
+    ggml_backend_sched_t *           sched_ref                    = nullptr; // kept in sync when sched is recreated
+
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data,
+                  bool op_offload = true, bool release_compute_after_encode = false);
     ~mtmd_backends();
+
+    // recreate scheduler to release temporary GPU compute buffers while idle
+    void release_compute();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 

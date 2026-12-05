@@ -1292,8 +1292,11 @@ private:
         const std::string media_marker = get_media_marker();
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
-            mparams.use_gpu          = params_base.mmproj_use_gpu;
-            mparams.device           = params_base.mmproj_device;
+            mparams.use_gpu               = params_base.mmproj_use_gpu;
+            mparams.device                = params_base.mmproj_device;
+            mparams.n_gpu_layers          = params_base.mmproj_n_gpu_layers;
+            mparams.tensor_buft_overrides = params_base.mmproj_tensor_buft_overrides.empty() ? nullptr : params_base.mmproj_tensor_buft_overrides.data();
+            mparams.stream                = params_base.mmproj_stream;
             mparams.print_timings    = false;
             mparams.n_threads        = params_base.cpuparams.n_threads;
             mparams.flash_attn_type  = params_base.flash_attn_type;

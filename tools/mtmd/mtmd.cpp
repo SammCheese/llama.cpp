@@ -606,6 +606,9 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* n_gpu_layers      */ -1,
+        /* tensor_buft_overrides */ nullptr,
+        /* stream            */ false,
     };
     return params;
 }
@@ -942,10 +945,23 @@ struct mtmd_context {
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
 
-        ggml_backend_buffer_type_t buft = device
-            ? ggml_backend_dev_buffer_type(device)
-            : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
-        models = mtmd_model_load(mmproj_fname, model_params, buft);
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+        ggml_backend_buffer_type_t gpu_buft = device ? ggml_backend_dev_buffer_type(device) : nullptr;
+
+        const bool use_stream = ctx_params.stream && device != nullptr;
+        ggml_backend_buffer_type_t pinned_host_buft = (use_stream && !no_alloc)
+            ? ggml_backend_dev_host_buffer_type(device)
+            : nullptr;
+
+        mtmd_model_buft_policy buft_policy;
+        buft_policy.gpu_buft              = gpu_buft;
+        buft_policy.host_buft             = pinned_host_buft ? pinned_host_buft : cpu_buft;
+        buft_policy.cpu_buft              = cpu_buft;
+        buft_policy.n_gpu_layers          = (use_stream && ctx_params.n_gpu_layers < 0) ? 0 : ctx_params.n_gpu_layers;
+        buft_policy.tensor_buft_overrides = ctx_params.tensor_buft_overrides;
+
+        models = mtmd_model_load(mmproj_fname, model_params, buft_policy);
 
         // soprano and pocket-tts without voice cloning have no encoder
         if (!models.v && !models.a && !models.gen_a) {
@@ -953,15 +969,26 @@ struct mtmd_context {
         }
 
         int max_nodes = 0;
+        bool any_host_weights = false;
         for (const auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
             if (m) {
                 max_nodes = std::max(max_nodes, m->max_nodes);
+                any_host_weights |= m->has_host_weights;
             }
+        }
+
+        // disable op_offload for static partial offload so CPU-assigned layers stay on CPU;
+        // keep op_offload enabled for streaming mode so ggml_backend_sched streams host weights per-op onto GPU
+        const bool sched_op_offload = !any_host_weights || use_stream;
+        const bool release_idle     = use_stream && !no_alloc;
+        if (any_host_weights && use_stream) {
+            max_nodes += 1024;
         }
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data,
+                                                   sched_op_offload, release_idle);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
@@ -995,9 +1022,13 @@ struct mtmd_context {
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
             const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
             if (size > 1) {
-                LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
-                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
+                LOG_INF("%s: %10s compute buffer size = %8.2f MiB%s\n", __func__,
+                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0,
+                        backends->release_compute_after_encode ? " (released when idle)" : "");
             }
+        }
+        if (backends->release_compute_after_encode) {
+            backends->release_compute();
         }
 
         // if both vision and audio mmproj are present, we need to validate their n_embd
@@ -1580,6 +1611,7 @@ struct mtmd_context {
         if (audio_preproc) {
             audio_preproc->mel_config.n_threads = n_threads;
             audio_preproc->mel_config.sched     = backends->sched.get();
+            backends->sched_ref                 = &audio_preproc->mel_config.sched;
             audio_preproc->initialize();
         }
     }

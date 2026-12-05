@@ -86,8 +86,11 @@ int main(int argc, char ** argv) {
     }
 
     mtmd_context_params mtmd_params = mtmd_context_params_default();
-    mtmd_params.use_gpu   = params.mmproj_use_gpu;
-    mtmd_params.device    = params.mmproj_device;
+    mtmd_params.use_gpu               = params.mmproj_use_gpu;
+    mtmd_params.device                = params.mmproj_device;
+    mtmd_params.n_gpu_layers          = params.mmproj_n_gpu_layers;
+    mtmd_params.tensor_buft_overrides = params.mmproj_tensor_buft_overrides.empty() ? nullptr : params.mmproj_tensor_buft_overrides.data();
+    mtmd_params.stream                = params.mmproj_stream;
     mtmd_params.n_threads = params.cpuparams.n_threads;
     mtmd::context_ptr mctx(mtmd_init_from_file(params.mmproj.path.c_str(), model, mtmd_params));
     if (!mctx) {

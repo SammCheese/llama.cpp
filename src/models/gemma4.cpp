@@ -464,7 +464,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         const int64_t n_head_kv = hparams.n_head_kv(il);
 
         if (record_layer_inp) {
-            res->t_layer_inp[il] = (n_rows_cur == n_tokens)
+            res->t_layer_inp[il] = (n_rows_cur <= n_tokens)
                 ? inpL_in
                 : ggml_view_2d(ctx0, inpL_in, n_embd, n_tokens, inpL_in->nb[1], 0);
         }
@@ -482,7 +482,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         cb(cur, "attn_norm", il);
 
         // branch 0 slice used for KV cache writes when running parallel branches
-        ggml_tensor * cur_kv = (n_rows_cur == n_tokens)
+        ggml_tensor * cur_kv = (n_rows_cur <= n_tokens)
             ? cur
             : ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);
 
@@ -776,7 +776,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_prune_ids);
             } else if (n_rows_cur == n_tokens && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
-            } else if (n_rows_cur != n_tokens) {
+            } else if (n_rows_cur > n_tokens) {
                 inp_this_layer = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, inp_this_layer, inp_this_layer->ne[0], n_tokens, par_B, 1), inp_this_layer->ne[0], n_rows_cur);
             }
 

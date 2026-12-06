@@ -3274,6 +3274,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_ADHD"));
     add_opt(common_arg(
+        {"-nckv", "--n-cpu-kv"}, "N",
+        "keep the KV cache of the first N offloaded layers in the CPU (for hybrid SWA models, non-SWA layers are moved first)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.n_cpu_kv = value;
+        }
+    ).set_env("LLAMA_ARG_N_CPU_KV"));
+    add_opt(common_arg(
         {"--mtp-beam-width"}, "N",
         string_format("entropy-gated MTP lookahead beam width, 1 = disabled, 2..4 = active (default: %d)", params.mtp_beam_width),
         [](common_params & params, int value) {

@@ -380,6 +380,8 @@ llama_context::llama_context(
     cparams.adhd                   = std::clamp(params.adhd, 0.0f, 2.0f);
     cparams.adhd_seed              = params.adhd_seed == LLAMA_DEFAULT_SEED ? (uint32_t) std::random_device{}() : params.adhd_seed;
 
+    cparams.n_cpu_kv               = std::max<int32_t>(0, params.n_cpu_kv);
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -590,6 +592,7 @@ llama_context::llama_context(
             model.n_gpu_layers() > model.hparams.n_layer_all &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
+            cparams.n_cpu_kv == 0 &&
             !model.has_tensor_overrides() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
@@ -835,9 +838,27 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);
             ggml_backend_dev_t device_fused = backend_fused ? ggml_backend_get_device(backend_fused) : nullptr;
 
-            // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
-            // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+            if (node.op == LLM_FUSED_OP_FLASH_ATTN || node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
+                // use the layer's actual KV buffer device so CPU-resident KV layers do not fail GPU FA probing
+                const ggml_tensor * k_root = node.tensor->src[1];
+                while (k_root) {
+                    if (k_root->view_src) {
+                        k_root = k_root->view_src;
+                    } else if (k_root->op == GGML_OP_CPY) {
+                        k_root = k_root->src[0];
+                    } else {
+                        break;
+                    }
+                }
+                if (k_root && k_root->buffer) {
+                    if (ggml_backend_buffer_is_host(k_root->buffer)) {
+                        device_layer = backend_cpu ? ggml_backend_get_device(backend_cpu) : nullptr;
+                    } else if (auto * dev_kv = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k_root->buffer))) {
+                        device_layer = dev_kv;
+                    }
+                }
+            }
 
             if (device_fused != device_layer) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
@@ -4895,6 +4916,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_adaptive_p              =*/ 0.0f,
         /*.adhd                        =*/ 0.0f,
         /*.adhd_seed                   =*/ LLAMA_DEFAULT_SEED,
+        /*.n_cpu_kv                    =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

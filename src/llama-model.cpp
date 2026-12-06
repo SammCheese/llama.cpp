@@ -3131,6 +3131,8 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 }
 
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    llama_kv_cpu_budget_scope kv_cpu_budget(cparams.n_cpu_kv);
+
     llama_memory_i * res;
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept

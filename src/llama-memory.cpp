@@ -66,6 +66,25 @@ bool llama_memory_status_is_fail(llama_memory_status status) {
     return false;
 }
 
+static thread_local int32_t * g_kv_cpu_budget = nullptr;
+
+llama_kv_cpu_budget_scope::llama_kv_cpu_budget_scope(int32_t n_cpu_kv)
+    : remaining(n_cpu_kv > 0 ? n_cpu_kv : 0), prev(g_kv_cpu_budget) {
+    g_kv_cpu_budget = &remaining;
+}
+
+llama_kv_cpu_budget_scope::~llama_kv_cpu_budget_scope() {
+    g_kv_cpu_budget = prev;
+}
+
+bool llama_kv_cpu_budget_scope::try_consume() {
+    if (g_kv_cpu_budget && *g_kv_cpu_budget > 0) {
+        --(*g_kv_cpu_budget);
+        return true;
+    }
+    return false;
+}
+
 //
 // llama_memory_bufs
 //

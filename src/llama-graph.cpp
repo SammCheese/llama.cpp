@@ -3331,6 +3331,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_scale) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
+    const ggml_tensor * k_root = k;
+    while (k_root) {
+        if (k_root->view_src) {
+            k_root = k_root->view_src;
+        } else if (k_root->op == GGML_OP_CPY) {
+            k_root = k_root->src[0];
+        } else {
+            break;
+        }
+    }
+    const bool kv_on_cpu = k_root && k_root->buffer && ggml_backend_buffer_is_host(k_root->buffer);
+
     // split the batch into streams if needed
     const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
 
@@ -3373,6 +3385,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        }
+        if (kv_on_cpu && backend_cpu && ggml_backend_supports_op(backend_cpu, cur)) {
+            // keep FA on CPU so ggml_backend_sched does not copy the CPU KV cache back to GPU
+            ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
@@ -3480,7 +3496,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // recombine streams
         cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
 
-        if (!cparams.offload_kqv) {
+        if ((!cparams.offload_kqv || kv_on_cpu) && backend_cpu) {
             // all nodes between the KV store and the attention output are run on the CPU
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
         }

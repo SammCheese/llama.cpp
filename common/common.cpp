@@ -1826,6 +1826,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.adhd                   = params.adhd;
     cparams.adhd_seed              = params.sampling.seed;
 
+    cparams.n_cpu_kv               = params.n_cpu_kv;
+
     return cparams;
 }
 

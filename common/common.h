@@ -648,6 +648,8 @@ struct common_params {
 
     float    adhd                   = 0.0f;  // ADHD mode strength in [0.0, 2.0] (0.0 = disabled, typical 0.3..1.0)
 
+    int32_t  n_cpu_kv               = 0;     // keep KV cache of first N offloaded layers in CPU (ISWA prioritizes non-SWA layers)
+
     int32_t  mtp_beam_width         = 1;     // entropy-gated MTP lookahead beam width (1 = disabled, 2..4 = active)
     int32_t  mtp_beam_depth         = 2;     // MTP lookahead continuation tokens per candidate branch (1..4)
     float    mtp_beam_entropy       = 0.75f; // minimum next-token Shannon entropy (nats) to trigger lookahead beam

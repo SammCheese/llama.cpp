@@ -60,6 +60,17 @@ struct llama_memory_bufs {
     const bool no_alloc;
 };
 
+// thread-local budget for keeping the first N offloaded KV cache layers on CPU during create_memory()
+struct llama_kv_cpu_budget_scope {
+    int32_t   remaining;
+    int32_t * prev;
+
+    explicit llama_kv_cpu_budget_scope(int32_t n_cpu_kv);
+    ~llama_kv_cpu_budget_scope();
+
+    static bool try_consume();
+};
+
 enum llama_memory_status {
     LLAMA_MEMORY_STATUS_SUCCESS = 0,
     LLAMA_MEMORY_STATUS_NO_UPDATE,

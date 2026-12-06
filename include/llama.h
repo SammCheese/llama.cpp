@@ -433,6 +433,8 @@ extern "C" {
         float    adhd;                   // ADHD inference strength in [0.0, 2.0] (0.0 = disabled, typical 0.3..1.0)
         uint32_t adhd_seed;              // RNG seed for ADHD attention/router perturbations (LLAMA_DEFAULT_SEED = random)
 
+        int32_t  n_cpu_kv;               // number of GPU-eligible KV cache layers to keep in CPU RAM (0 = off; ISWA moves non-SWA layers first)
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

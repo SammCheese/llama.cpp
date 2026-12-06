@@ -622,8 +622,8 @@ struct common_params {
     ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for SWA K (GGML_TYPE_COUNT = inherit)
     ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for SWA V (GGML_TYPE_COUNT = inherit)
 
-    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-    float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
     int32_t  parallel_layer_start   = -1;    // inclusive start layer for parallel multi-branch execution (-1 = disabled)
     int32_t  parallel_layer_end     = -1;    // inclusive end layer for parallel multi-branch execution (-1 = disabled)

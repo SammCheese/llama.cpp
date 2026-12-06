@@ -381,6 +381,7 @@ llama_context::llama_context(
     cparams.adhd_seed              = params.adhd_seed == LLAMA_DEFAULT_SEED ? (uint32_t) std::random_device{}() : params.adhd_seed;
 
     cparams.n_cpu_kv               = std::max<int32_t>(0, params.n_cpu_kv);
+    cparams.moe_cache_borrow       = params.moe_cache_borrow;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -967,10 +968,24 @@ void llama_context::sched_reserve() {
 
     synchronize();
 
+    if (moe_cache && moe_cache->is_borrowed()) {
+        gf_res_prev_active = nullptr;
+        for (auto & res : gf_res_prev) {
+            res->reset();
+        }
+        sched.reset();
+        moe_cache->borrow_restore();
+    }
+
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    if (moe_cache && cparams.moe_cache_borrow && !cparams.training) {
+        // keep only the small decode compute buffer allocated alongside the MoE cache; large prefills borrow the cache VRAM
+        const uint32_t max_cached = (uint32_t) std::max<int64_t>(1, moe_cache->max_cached_tokens());
+        n_tokens = std::min(n_tokens, std::max(n_seqs, max_cached));
+    }
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -2098,6 +2113,43 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    if (moe_cache && cparams.moe_cache_borrow && !cparams.training) {
+        const bool want_borrow = (int64_t) ubatch.n_tokens > moe_cache->max_cached_tokens();
+        if (want_borrow && !moe_cache->is_borrowed()) {
+            // sync scheduler directly so in-flight perf counters (t_compute_start_us / n_queued_tokens) stay intact
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            gf_res_prev_active = nullptr;
+            for (auto & r : gf_res_prev) {
+                r->reset();
+            }
+            moe_cache->borrow_release();
+            sched.reset();
+            sched_new({
+                /*.max_nodes  =*/ graph_max_nodes(),
+                /*.parallel   =*/ cparams.pipeline_parallel,
+                /*.op_offload =*/ cparams.op_offload,
+            });
+        } else if (!want_borrow && moe_cache->is_borrowed()) {
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            gf_res_prev_active = nullptr;
+            for (auto & r : gf_res_prev) {
+                r->reset();
+            }
+            // free the large prefill compute buffer before restoring the MoE cache VRAM bank
+            sched.reset();
+            moe_cache->borrow_restore();
+            sched_new({
+                /*.max_nodes  =*/ graph_max_nodes(),
+                /*.parallel   =*/ cparams.pipeline_parallel,
+                /*.op_offload =*/ cparams.op_offload,
+            });
+        }
     }
 
     auto * res = get_gf_res_prev();
@@ -4926,6 +4978,7 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.parallel_noise_dynamic      =*/ false,
+        /*.moe_cache_borrow            =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

@@ -904,6 +904,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    if (params.cpu_p_cores) {
+        common_cpu_apply_p_cores(params.cpuparams);
+        if (params.cpuparams_batch.n_threads >= 0) {
+            common_cpu_apply_p_cores(params.cpuparams_batch);
+        }
+    }
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
 
@@ -3283,6 +3290,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.n_cpu_kv = value;
         }
     ).set_env("LLAMA_ARG_N_CPU_KV"));
+    add_opt(common_arg(
+        {"-cpc", "--cpu-p-cores"},
+        "restrict CPU threads to physical performance cores, excluding efficiency cores and SMT siblings (add --cpu-strict 1 for 1-to-1 pinning)",
+        [](common_params & params) {
+            params.cpu_p_cores = true;
+        }
+    ).set_env("LLAMA_ARG_CPU_P_CORES"));
+    add_opt(common_arg(
+        {"--moe-cache-borrow"},
+        "temporarily borrow --moe-cache-mib VRAM during large prefills so larger -ub chunks fit, then restore and warm-refill the cache for decode",
+        [](common_params & params) {
+            params.moe_cache_borrow = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_BORROW"));
     add_opt(common_arg(
         {"--mtp-beam-width"}, "N",
         string_format("entropy-gated MTP lookahead beam width, 1 = disabled, 2..4 = active (default: %d)", params.mtp_beam_width),

@@ -200,11 +200,184 @@ static int cpu_count_math_cpus(int n_cpu) {
 
 #endif // __x86_64__ && __linux__
 
+std::vector<int32_t> common_cpu_get_p_cores() {
+    std::vector<int32_t> res;
+#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__)
+    DWORD buffer_size = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &buffer_size)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return res;
+        }
+    }
+    std::vector<char> buffer(buffer_size);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &buffer_size)) {
+        return res;
+    }
+
+    struct core_info {
+        uint8_t efficiency;
+        int32_t first_lp;
+    };
+    std::vector<core_info> cores;
+    uint8_t max_eff = 0;
+
+    DWORD offset = 0;
+    while (offset < buffer_size) {
+        const auto * info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(buffer.data() + offset);
+        if (info->Relationship == RelationProcessorCore) {
+            int32_t first_lp = -1;
+            for (WORD g = 0; g < info->Processor.GroupCount && first_lp < 0; ++g) {
+                const GROUP_AFFINITY & ga = info->Processor.GroupMask[g];
+                for (int bit = 0; bit < 64; ++bit) {
+                    if (ga.Mask & (KAFFINITY(1) << bit)) {
+                        first_lp = static_cast<int32_t>(ga.Group * 64 + bit);
+                        break;
+                    }
+                }
+            }
+            if (first_lp >= 0 && first_lp < GGML_MAX_N_THREADS) {
+                const uint8_t eff = info->Processor.EfficiencyClass;
+                max_eff = std::max(max_eff, eff);
+                cores.push_back({ eff, first_lp });
+            }
+        }
+        offset += info->Size;
+    }
+
+    for (const auto & c : cores) {
+        if (c.efficiency == max_eff) {
+            res.push_back(c.first_lp);
+        }
+    }
+#elif defined(__linux__) && !defined(__ANDROID__)
+    auto read_sysfs_long = [](const std::string & path) -> long {
+        std::ifstream f(path);
+        long v = -1;
+        if (f >> v) {
+            return v;
+        }
+        return -1;
+    };
+
+    auto parse_cpulist = [](const std::string & path, std::unordered_set<int32_t> & out) -> bool {
+        std::ifstream f(path);
+        std::string line;
+        if (!std::getline(f, line) || line.empty()) {
+            return false;
+        }
+        const char * p = line.c_str();
+        while (*p) {
+            char * end = nullptr;
+            long lo = std::strtol(p, &end, 10);
+            if (end == p) {
+                break;
+            }
+            long hi = lo;
+            if (*end == '-') {
+                p = end + 1;
+                hi = std::strtol(p, &end, 10);
+            }
+            for (long c = lo; c <= hi && c < GGML_MAX_N_THREADS; ++c) {
+                out.insert(static_cast<int32_t>(c));
+            }
+            p = end;
+            while (*p == ',' || *p == ' ' || *p == '\t') {
+                ++p;
+            }
+        }
+        return !out.empty();
+    };
+
+    const int n_cpu = std::min<int>((int) sysconf(_SC_NPROCESSORS_ONLN), GGML_MAX_N_THREADS);
+    if (n_cpu < 1) {
+        return res;
+    }
+
+    // prefer Intel hybrid PMU P-core list when exposed by the kernel
+    std::unordered_set<int32_t> p_set;
+    const bool has_pmu_p = parse_cpulist("/sys/devices/cpu_core/cpus", p_set);
+
+    // fallback: ARM/hybrid cpu_capacity
+    long max_cap = -1;
+    std::vector<long> caps(n_cpu, -1);
+    if (!has_pmu_p) {
+        for (int cpu = 0; cpu < n_cpu; ++cpu) {
+            caps[cpu] = read_sysfs_long("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity");
+            max_cap = std::max(max_cap, caps[cpu]);
+        }
+    }
+
+#if defined(__x86_64__)
+    // fallback: CPUID 0x1A on hybrid x86 CPUs when cpu_core PMU is absent
+    if (!has_pmu_p && max_cap < 0 && is_hybrid_cpu()) {
+        cpu_set_t saved;
+        if (!pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved)) {
+            for (int cpu = 0; cpu < n_cpu; ++cpu) {
+                if (pin_cpu(cpu) == 0 && !is_running_on_efficiency_core()) {
+                    p_set.insert(cpu);
+                }
+            }
+            pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
+        }
+    }
+#endif
+
+    // keep one logical CPU per physical P-core (avoid SMT siblings)
+    std::unordered_set<uint64_t> seen_cores;
+    for (int cpu = 0; cpu < n_cpu; ++cpu) {
+        if (!p_set.empty() && p_set.find(cpu) == p_set.end()) {
+            continue;
+        }
+        if (p_set.empty() && max_cap > 0 && caps[cpu] >= 0 && caps[cpu] < max_cap) {
+            continue;
+        }
+        const long pkg  = read_sysfs_long("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+        const long core = read_sysfs_long("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+        if (pkg >= 0 && core >= 0) {
+            const uint64_t key = (static_cast<uint64_t>(pkg) << 32) | static_cast<uint32_t>(core);
+            if (!seen_cores.insert(key).second) {
+                continue;
+            }
+        }
+        res.push_back(cpu);
+    }
+#endif
+    return res;
+}
+
+bool common_cpu_apply_p_cores(common_cpu_params & cpuparams) {
+    if (cpuparams.mask_valid) {
+        return false;
+    }
+    const auto p_cores = common_cpu_get_p_cores();
+    if (p_cores.empty()) {
+        return false;
+    }
+    std::memset(cpuparams.cpumask, 0, sizeof(cpuparams.cpumask));
+    for (int32_t cpu : p_cores) {
+        if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) {
+            cpuparams.cpumask[cpu] = true;
+        }
+    }
+    cpuparams.mask_valid = true;
+    if (cpuparams.n_threads < 0) {
+        cpuparams.n_threads = static_cast<int32_t>(p_cores.size());
+    }
+    COM_INF("%s: confining %d thread(s) to %zu physical P-core(s)\n", __func__, cpuparams.n_threads, p_cores.size());
+    return true;
+}
+
 /**
  * Returns number of CPUs on system that are useful for math.
  */
 int32_t common_cpu_get_num_math() {
-#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
+#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__)
+    const auto p_cores = common_cpu_get_p_cores();
+    if (!p_cores.empty()) {
+        return static_cast<int32_t>(p_cores.size());
+    }
+#elif defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
     int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (n_cpu < 1) {
         return common_cpu_get_num_physical_cores();
@@ -1827,6 +2000,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.adhd_seed              = params.sampling.seed;
 
     cparams.n_cpu_kv               = params.n_cpu_kv;
+    cparams.moe_cache_borrow       = params.moe_cache_borrow;
 
     return cparams;
 }

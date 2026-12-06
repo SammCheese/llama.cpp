@@ -81,6 +81,17 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // largest ubatch token count where all cached groups read from the MoE cache instead of copying full host tensors
+    int64_t max_cached_tokens() const;
+
+    bool is_borrowed() const;
+
+    // release device cache buffers so a large prefill can use that VRAM for its compute buffer
+    void borrow_release();
+
+    // re-allocate device cache buffers and refill previously cached LRU experts
+    void borrow_restore();
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

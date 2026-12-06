@@ -453,6 +453,7 @@ extern "C" {
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool parallel_noise_dynamic; // re-seed orthogonal branch perturbations every token step (false = fixed subspace per branch)
+        bool moe_cache_borrow;       // borrow MoE cache VRAM for large prefill compute buffers and restore it for decode
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

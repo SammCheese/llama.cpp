@@ -818,11 +818,17 @@ struct llama_moe_cache::impl {
     int32_t * ids_pinned  = nullptr;
     size_t    ids_cap     = 0;
 
+    bool no_alloc_mode = false;
+    bool borrowed      = false;
+    size_t borrow_count = 0;
+    double borrow_refill_ms = 0.0;
+    std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
+
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t max_expert_used) :
-            n_expert_used(std::max<int32_t>(model.hparams.n_expert_used_max(), max_expert_used)), layers(model.layers.size()), phys_of(model.layers.size(), -1), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+            n_expert_used(std::max<int32_t>(model.hparams.n_expert_used_max(), max_expert_used)), layers(model.layers.size()), phys_of(model.layers.size(), -1), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)), no_alloc_mode(no_alloc) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1005,8 +1011,6 @@ struct llama_moe_cache::impl {
         }
         ctx_host  = init_ctx(n_tensors_host);
         ctx_views = init_ctx(2);
-
-        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
 
         ggml_backend_buffer_type_t buft_pinned = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend));
         ggml_backend_buffer_type_t buft_host = buft_pinned != nullptr ? buft_pinned : ggml_backend_cpu_buffer_type();
@@ -1256,6 +1260,9 @@ struct llama_moe_cache::impl {
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const {
+        if (borrowed) {
+            return nullptr;
+        }
         if (il < 0 || il >= (int32_t) layers.size() || phys_of[il] < 0) {
             return nullptr;
         }
@@ -1302,16 +1309,25 @@ struct llama_moe_cache::impl {
     }
 
     ggml_tensor * get_experts(const ggml_tensor * w) const {
+        if (borrowed) {
+            return nullptr;
+        }
         const auto it = bindings.find(w);
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
+        if (borrowed) {
+            return nullptr;
+        }
         const auto it = bindings.find(w);
         return it != bindings.end() ? it->second.scales[kind] : nullptr;
     }
 
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+        if (borrowed) {
+            return 0;
+        }
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
             return 0;
@@ -1483,6 +1499,151 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    int64_t max_cached_tokens() const {
+        int64_t res = max_batch;
+        bool has_any = false;
+        for (const group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            has_any = true;
+            const int64_t slots_per_layer = std::max<int64_t>(1, g.n_slots / (int64_t) g.layers.size());
+            const int64_t cap = std::min<int64_t>(max_batch, std::max<int64_t>(8, (slots_per_layer * 2) / std::max<int64_t>(1, n_expert_used)));
+            const int64_t n_exp = g.ref[0]->ne[2];
+            const int64_t fit = g.n_slots >= n_exp ? max_batch : (g.n_slots / std::max<int64_t>(1, n_expert_used));
+            res = std::min(res, std::min(cap, fit));
+        }
+        return has_any ? std::max<int64_t>(1, res) : 0;
+    }
+
+    void borrow_release() {
+        if (borrowed || no_alloc_mode) {
+            return;
+        }
+        for (device & d : devices) {
+            if (!d.ctx || !d.buf) {
+                continue;
+            }
+            ggml_backend_synchronize(d.backend);
+            // detach tensor pointers before freeing the buffer so ggml_backend_alloc_ctx_tensors_from_buft can rebind them on restore
+            for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+                t->buffer = nullptr;
+                t->data   = nullptr;
+            }
+            d.buf.reset();
+        }
+        borrowed = true;
+        borrow_count++;
+    }
+
+    void borrow_restore() {
+        if (!borrowed || no_alloc_mode) {
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+
+        for (device & d : devices) {
+            if (!d.ctx) {
+                continue;
+            }
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache");
+            ggml_backend_buffer_clear(d.buf.get(), 0);
+            d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+            ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
+
+        for (group & g : groups) {
+            for (const auto & banks : g.scale_banks) {
+                if (ggml_tensor * bank = banks[LLAMA_MOE_CACHE_SCALE_INPUT]) {
+                    const std::vector<float> ones(ggml_nelements(bank), 1.0f);
+                    ggml_backend_tensor_set(bank, ones.data(), 0, ggml_nbytes(bank));
+                }
+            }
+        }
+
+        for (const auto & [dst, src] : scalar_scales) {
+            float v;
+            ggml_backend_tensor_get(src, &v, 0, sizeof(v));
+            ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
+        }
+
+        // refill previously occupied LRU slots so multi-turn decode resumes warm
+        constexpr size_t max_batch_copies = 256;
+        size_t refilled_slots = 0;
+        for (group & g : groups) {
+            if (g.n_slots == 0 || g.lru.n_filled == 0) {
+                continue;
+            }
+            ggml_backend_t backend = devices[g.id].backend;
+            batch_tensors.clear();
+            batch_srcs.clear();
+            batch_offsets.clear();
+            batch_sizes.clear();
+
+            auto flush_batch = [&]() {
+                if (!batch_tensors.empty()) {
+                    ggml_backend_tensor_set_batch_async(backend, batch_tensors.data(), batch_srcs.data(),
+                        batch_offsets.data(), batch_sizes.data(), batch_tensors.size());
+                    batch_tensors.clear();
+                    batch_srcs.clear();
+                    batch_offsets.clear();
+                    batch_sizes.clear();
+                }
+            };
+            auto push_copy = [&](ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+                batch_tensors.push_back(tensor);
+                batch_srcs.push_back(data);
+                batch_offsets.push_back(offset);
+                batch_sizes.push_back(size);
+                if (batch_tensors.size() >= max_batch_copies) {
+                    flush_batch();
+                }
+            };
+
+            for (int32_t s = 0; s < g.n_slots; ++s) {
+                const int32_t key = g.lru.key_of[s];
+                if (key < 0) {
+                    continue;
+                }
+                refilled_slots++;
+                const int32_t il = key / g.lru.n_expert;
+                const int32_t e  = key % g.lru.n_expert;
+                const layer & l  = layers[il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    const size_t expert_size = w->nb[2];
+                    const uint8_t * src = (const uint8_t *) w->data + (size_t) e * expert_size;
+                    if (reader) {
+                        uploads.push_back({ bank, (size_t) s * expert_size, src, expert_size });
+                    } else {
+                        push_copy(bank, src, (size_t) s * expert_size, expert_size);
+                    }
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = (size_t) rows * sizeof(float);
+                            push_copy(scale_bank, l.scales[ip][k].data() + (size_t) e * rows, (size_t) s * scale_size, scale_size);
+                        }
+                    }
+                }
+            }
+            if (!uploads.empty()) {
+                reader->upload(backend, uploads);
+                uploads.clear();
+            }
+            flush_batch();
+            ggml_backend_synchronize(backend);
+        }
+
+        const double ms = (ggml_time_us() - t0) / 1000.0;
+        borrow_refill_ms += ms;
+        if (refilled_slots > 0) {
+            LLAMA_LOG_DEBUG("%s: restored MoE cache (%zu slots refilled in %.1f ms)\n", __func__, refilled_slots, ms);
+        }
+        borrowed = false;
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -1499,6 +1660,9 @@ struct llama_moe_cache::impl {
         }
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+        }
+        if (borrow_count > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: prefill borrows = %zu (restore/refill total = %.1f ms)\n", borrow_count, borrow_refill_ms);
         }
     }
 };
@@ -1638,4 +1802,20 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         }
     }
     return res;
+}
+
+int64_t llama_moe_cache::max_cached_tokens() const {
+    return pimpl->max_cached_tokens();
+}
+
+bool llama_moe_cache::is_borrowed() const {
+    return pimpl->borrowed;
+}
+
+void llama_moe_cache::borrow_release() {
+    pimpl->borrow_release();
+}
+
+void llama_moe_cache::borrow_restore() {
+    pimpl->borrow_restore();
 }

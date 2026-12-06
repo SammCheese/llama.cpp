@@ -83,6 +83,7 @@ struct llama_cparams {
     uint32_t adhd_seed;
 
     int32_t  n_cpu_kv;
+    bool     moe_cache_borrow;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

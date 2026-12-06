@@ -81,6 +81,8 @@ struct common_cpu_params {
 
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
+std::vector<int32_t> common_cpu_get_p_cores();
+bool common_cpu_apply_p_cores(common_cpu_params & cpuparams);
 
 //
 // Common params
@@ -649,6 +651,8 @@ struct common_params {
     float    adhd                   = 0.0f;  // ADHD mode strength in [0.0, 2.0] (0.0 = disabled, typical 0.3..1.0)
 
     int32_t  n_cpu_kv               = 0;     // keep KV cache of first N offloaded layers in CPU (ISWA prioritizes non-SWA layers)
+    bool     cpu_p_cores            = false; // restrict CPU threads to physical performance cores (skip E-cores and SMT siblings)
+    bool     moe_cache_borrow       = false; // borrow MoE cache VRAM during large prefills so big -ub chunks fit alongside a large MoE cache
 
     int32_t  mtp_beam_width         = 1;     // entropy-gated MTP lookahead beam width (1 = disabled, 2..4 = active)
     int32_t  mtp_beam_depth         = 2;     // MTP lookahead continuation tokens per candidate branch (1..4)

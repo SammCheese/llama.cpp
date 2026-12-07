@@ -3331,17 +3331,20 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_scale) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
-    const ggml_tensor * k_root = k;
-    while (k_root) {
-        if (k_root->view_src) {
-            k_root = k_root->view_src;
-        } else if (k_root->op == GGML_OP_CPY) {
-            k_root = k_root->src[0];
-        } else {
-            break;
+    bool kv_on_cpu = false;
+    if (cparams.n_cpu_kv > 0) {
+        const ggml_tensor * k_root = k;
+        while (k_root) {
+            if (k_root->view_src) {
+                k_root = k_root->view_src;
+            } else if (k_root->op == GGML_OP_CPY) {
+                k_root = k_root->src[0];
+            } else {
+                break;
+            }
         }
+        kv_on_cpu = k_root && k_root->buffer && ggml_backend_buffer_is_host(k_root->buffer);
     }
-    const bool kv_on_cpu = k_root && k_root->buffer && ggml_backend_buffer_is_host(k_root->buffer);
 
     // split the batch into streams if needed
     const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];

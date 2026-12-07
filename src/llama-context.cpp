@@ -840,7 +840,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             ggml_backend_dev_t device_fused = backend_fused ? ggml_backend_get_device(backend_fused) : nullptr;
 
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
-            if (node.op == LLM_FUSED_OP_FLASH_ATTN || node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
+            if (cparams.n_cpu_kv > 0 && (node.op == LLM_FUSED_OP_FLASH_ATTN || node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS)) {
                 // use the layer's actual KV buffer device so CPU-resident KV layers do not fail GPU FA probing
                 const ggml_tensor * k_root = node.tensor->src[1];
                 while (k_root) {

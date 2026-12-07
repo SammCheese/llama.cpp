@@ -14,6 +14,7 @@
 		ChatFormInput,
 		ChatFormInputFileInputInvisible,
 		ChatFormMcpResourcesList,
+		ChatFormPermissionMode,
 		ChatFormPickers,
 		ChatFormSystemMessageAttachment,
 		ChatFormSystemMessageChip,
@@ -260,6 +261,8 @@
 	// On a desktop the folder shows under the form while its tools are on, set or not, and the
 	// + menu repeats it. A phone has no chip: a chat shows the folder in its header (see
 	// ChatScreenMobileHeader), and a new chat, which has no header yet, in the + menu
+	// the mode is for llama-server's own tools: without them, MCP servers' calls ask as in Auto
+	let showPermissionMode = $derived(conversationsStore.preferences.areServerToolsOn());
 	let showWorkingDirectoryChip = $derived(showWorkingDirectory && !deviceStore.isMobile);
 	let isWorkingDirectoryInAddMenu = $derived(
 		showWorkingDirectory && (!deviceStore.isMobile || !conversationsStore.activeConversation)
@@ -419,10 +422,6 @@
 	$effect(() => {
 		void textHeight;
 
-		const content = inputRef?.getContentDOM();
-		const lineHeight = content ? parseFloat(getComputedStyle(content).lineHeight) : 0;
-		const lines = content && lineHeight ? content.offsetHeight / lineHeight : 0;
-		const fitsOneLine = lines < CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES;
 		const length = value.length;
 
 		// an emptied form tries the one row again; one that wraps while empty keeps the two rows
@@ -430,9 +429,17 @@
 
 		lastLength = length;
 
+		// not a candidate for the one row: nothing to measure, and measuring would force a layout
+		// of the page on every keystroke for nothing
 		if (!canBeSingleRow) {
 			isSingleRow = false;
-		} else if (isSingleRow && !fitsOneLine) {
+
+			return;
+		}
+
+		const fitsOneLine = textLines() < CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES;
+
+		if (isSingleRow && !fitsOneLine) {
 			isSingleRow = false;
 			wrappedAtLength = length;
 		} else if (!isSingleRow && length < wrappedAtLength) {
@@ -491,9 +498,19 @@
 		micUnavailableReason = microphoneUnavailableReason();
 	});
 
-	/** Expands for the message as it stands, e.g. one put back after a send failed. */
+	/** Lines the text takes up as laid out now. */
+	function textLines(): number {
+		const content = inputRef?.getContentDOM();
+		const lineHeight = content ? parseFloat(getComputedStyle(content).lineHeight) : 0;
+
+		return content && lineHeight ? content.offsetHeight / lineHeight : 0;
+	}
+
+	/** Expands for a message put back after a send failed, unless it fits one line. */
 	export function expandForMessage() {
-		expansion.handleInput();
+		if (value.includes('\n') || textLines() >= CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES) {
+			expansion.expandForMessage();
+		}
 	}
 
 	export function focus() {
@@ -947,7 +964,7 @@
 			data-single-row={isSingleRow || undefined}
 			data-slot="input-area"
 		>
-			<!-- a single row has no room for it: a message expands once it has a second line -->
+			<!-- a single row has no room for it: a message that fits one row stays in it -->
 			{#if expandable && !isSingleRow}
 				<ActionIcon
 					class={expandToggleClass}
@@ -993,7 +1010,6 @@
 					expanded={isExpanded}
 					onInput={() => {
 						voice.handleUserInput();
-						expansion.handleInput();
 						pickers.handleInput();
 						onValueChange?.(value);
 					}}
@@ -1091,8 +1107,8 @@
 
 	<!-- The chips sit under the card. On a new chat, where the page centres the form, they
 	     hang below it and take no room: the card stays where it is as they come and go. Writing a
-	     system message is about that message alone, so the folder, the model and its context step
-	     out with it -->
+	     system message is about that message alone, so the folder, the approvals, the model and its
+	     context step out with it -->
 	{#if !systemMode}
 		<!-- the row under the card keeps its room whether its agent controls show or not, so the
 		     messages above never move: in plain chat the card slides down into that room instead
@@ -1142,8 +1158,13 @@
 					</div>
 				{/if}
 
-				<!-- across from the folder: the model and its context; both fade in and out together -->
+				<!-- across from the folder: the approvals with llama-server's tools on, the model
+				     and its context; all of them fade in and out together -->
 				<div {...agentItem} class="ml-auto flex items-center gap-0.5">
+					{#if showPermissionMode}
+						<ChatFormPermissionMode {disabled} />
+					{/if}
+
 					{#if isModelSelectorShown && !deviceStore.isMobile}
 						<!-- the reasoning effort sits in the model picker, under the models -->
 						<div class="flex">

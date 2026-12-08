@@ -533,6 +533,27 @@ void ggml_backend_tensor_set_batch_async(ggml_backend_t backend, struct ggml_ten
     backend->iface.set_tensor_batch_async(backend, tensors, data, offsets, sizes, n_copies);
 }
 
+bool ggml_backend_tensor_copy_weight_async(ggml_backend_t dst_backend, const struct ggml_tensor * src_host, struct ggml_tensor * dst_dev) {
+    if (dst_backend == NULL || src_host == NULL || dst_dev == NULL || src_host->buffer == NULL || src_host->data == NULL) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(src_host);
+    if (ggml_backend_buffer_is_host(src_host->buffer)) {
+        ggml_backend_tensor_set_async(dst_backend, dst_dev, src_host->data, 0, nbytes);
+        return true;
+    }
+    if (src_host->buffer->iface.get_repack_layout != NULL &&
+            dst_backend->iface.supports_repack_layout != NULL &&
+            dst_backend->iface.set_repacked_tensor_async != NULL) {
+        const int layout = src_host->buffer->iface.get_repack_layout(src_host->buffer, src_host);
+        if (layout != GGML_REPACK_LAYOUT_NONE && dst_backend->iface.supports_repack_layout(dst_backend, layout)) {
+            dst_backend->iface.set_repacked_tensor_async(dst_backend, dst_dev, src_host->data, nbytes, layout, false);
+            return true;
+        }
+    }
+    return false;
+}
+
 void ggml_backend_tensor_get_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size,
             size_t n_copies, size_t stride_tensor, size_t stride_data) {
     GGML_ASSERT(backend);
@@ -1194,10 +1215,19 @@ static bool ggml_is_view_op(enum ggml_op op) {
     return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
 }
 
+static int ggml_backend_sched_get_repack_layout(const struct ggml_tensor * t) {
+    const struct ggml_tensor * base = t->view_src ? t->view_src : t;
+    if (base->buffer == NULL || base->buffer->iface.get_repack_layout == NULL) {
+        return GGML_REPACK_LAYOUT_NONE;
+    }
+    return base->buffer->iface.get_repack_layout(base->buffer, base);
+}
+
 static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
-    return t->buffer != NULL &&
-        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-        ggml_backend_buffer_is_host(t->buffer);
+    const struct ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->buffer != NULL &&
+        ggml_backend_buffer_get_usage(base->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        (ggml_backend_buffer_is_host(base->buffer) || ggml_backend_sched_get_repack_layout(t) != GGML_REPACK_LAYOUT_NONE);
 }
 
 // scheduler
@@ -1436,8 +1466,21 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                 // check if a backend with higher prio wants to offload the op
-                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
+                const int repack_layout = ggml_backend_sched_get_repack_layout(src);
+                if (sched->op_offload && src_backend_id == sched->n_backends - 1 &&
+                        (ggml_backend_buffer_is_host(src->buffer) || repack_layout != GGML_REPACK_LAYOUT_NONE)) {
+                    // repacked AVX2 GEMM beats GPU PCIe+unpack on small batches unless user explicitly overrides threshold
+                    static const bool has_min_batch_env = getenv("GGML_OP_OFFLOAD_MIN_BATCH") != NULL;
+                    if (repack_layout != GGML_REPACK_LAYOUT_NONE && !has_min_batch_env &&
+                            tensor->op == GGML_OP_MUL_MAT && tensor->ne[1] * tensor->ne[2] * tensor->ne[3] < 24) {
+                        continue;
+                    }
                     for (int b = 0; b < src_backend_id; b++) {
+                        if (repack_layout != GGML_REPACK_LAYOUT_NONE &&
+                                (sched->backends[b]->iface.supports_repack_layout == NULL ||
+                                 !sched->backends[b]->iface.supports_repack_layout(sched->backends[b], repack_layout))) {
+                            continue;
+                        }
                         if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                             SET_CAUSE(tensor, "1.off");
                             return b;
@@ -1529,6 +1572,53 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
         *node_backend_id = cur_backend_id;
         SET_CAUSE(node, "2.sup");
     }
+}
+
+static bool ggml_backend_sched_can_prefetch_weight(ggml_backend_sched_t sched, int split_id, const struct ggml_tensor * input) {
+    if (!sched->op_offload || sched->n_copies != 1 || split_id <= 0) {
+        return false;
+    }
+    const struct ggml_backend_sched_split * split = &sched->splits[split_id];
+    const struct ggml_backend_sched_split * prev  = &sched->splits[split_id - 1];
+    if (split->backend_id != prev->backend_id) {
+        return false;
+    }
+    ggml_backend_t backend = sched->backends[split->backend_id];
+    if (backend->iface.prefetch_tensor_async == NULL || backend->iface.prefetch_tensor_wait == NULL || backend->iface.prefetch_record_ready == NULL) {
+        return false;
+    }
+    if (input->view_src != NULL || !ggml_backend_sched_is_host_weight(input) || (input->flags & GGML_TENSOR_FLAG_INPUT) || ggml_nbytes(input) < 1024*1024) {
+        return false;
+    }
+    const int repack_layout = ggml_backend_sched_get_repack_layout(input);
+    if (repack_layout != GGML_REPACK_LAYOUT_NONE &&
+            (backend->iface.set_repacked_tensor_async == NULL ||
+             backend->iface.supports_repack_layout == NULL ||
+             !backend->iface.supports_repack_layout(backend, repack_layout))) {
+        return false;
+    }
+    if (sched->callback_copy != NULL) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_backend_sched_emit_split_input(ggml_backend_sched_t sched, struct ggml_cgraph * graph_copy, struct ggml_backend_sched_split * split, int j) {
+    assert(graph_copy->size > (graph_copy->n_nodes + 1));
+
+    struct ggml_tensor * input = split->inputs[j];
+    const size_t input_id = hash_id(input);
+    struct ggml_tensor * input_cpy = split->input_copies[j * sched->n_copies + sched->cur_copy];
+
+    // add a dependency to the input source so that it is not freed before the copy is done
+    struct ggml_tensor * input_dep = ggml_view_tensor(sched->ctx, input);
+    input_dep->src[0] = input;
+    sched->node_backend_ids[graph_copy->n_nodes] = sched->hv_tensor_backend_ids[input_id];
+    graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
+
+    // add a dependency to the input copy so that it is allocated at the start of the split
+    sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
+    graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
@@ -1813,7 +1903,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                     // check if a weight is on a different and incompatible backend
                     // by starting a new split, the memory of the previously offloaded weights can be reused
-                    if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                    // skip tiny weights (norms, biases, scales) so they stay fused without extra split syncs;
+                    // preserve all weight splits when callback_copy is active (e.g. llama_moe_cache)
+                    if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                            (sched->callback_copy != NULL || ggml_nbytes(src) >= 1024*1024)) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
                             need_new_split = true;
@@ -2064,22 +2157,22 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         struct ggml_backend_sched_split * split = &sched->splits[i];
 
         // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split
+        // host weights prefetched during split i-1 were already emitted before split i-1's nodes
         for (int j = 0; j < split->n_inputs; j++) {
-            assert(graph_copy->size > (graph_copy->n_nodes + 1));
+            if (ggml_backend_sched_can_prefetch_weight(sched, i, split->inputs[j])) {
+                continue;
+            }
+            ggml_backend_sched_emit_split_input(sched, graph_copy, split, j);
+        }
 
-            struct ggml_tensor * input = split->inputs[j];
-            const size_t input_id = hash_id(input);
-            struct ggml_tensor * input_cpy = split->input_copies[j * sched->n_copies + sched->cur_copy];
-
-            // add a dependency to the input source so that it is not freed before the copy is done
-            struct ggml_tensor * input_dep = ggml_view_tensor(sched->ctx, input);
-            input_dep->src[0] = input;
-            sched->node_backend_ids[graph_copy->n_nodes] = sched->hv_tensor_backend_ids[input_id];
-            graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
-
-            // add a dependency to the input copy so that it is allocated at the start of the split
-            sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
-            graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
+        // hoist split i+1's prefetched host weights before split i's nodes so gallocr keeps them disjoint from split i
+        if (i + 1 < sched->n_splits) {
+            struct ggml_backend_sched_split * next_split = &sched->splits[i + 1];
+            for (int j = 0; j < next_split->n_inputs; j++) {
+                if (ggml_backend_sched_can_prefetch_weight(sched, i + 1, next_split->inputs[j])) {
+                    ggml_backend_sched_emit_split_input(sched, graph_copy, next_split, j);
+                }
+            }
         }
 
         for (int j = split->i_start; j < split->i_end; j++) {
@@ -2251,13 +2344,30 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
 
+    // repacked host weight (CPU_REPACK): DMA to GPU staging buffer and un-repack on stream
+    const int repack_layout = ggml_backend_sched_get_repack_layout(input);
+    if (sched->callback_copy == NULL && repack_layout != GGML_REPACK_LAYOUT_NONE && split_backend->iface.set_repacked_tensor_async != NULL) {
+        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+            ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+        }
+        split_backend->iface.set_repacked_tensor_async(split_backend, input_cpy, input->data, ggml_nbytes(input), repack_layout, false);
+        return false;
+    }
+
     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
-        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
-        return true;
+            ggml_backend_buffer_is_host(input_buf) && ggml_nbytes(input) > 0) {
+        if (!ggml_backend_sched_is_host_weight(input)) {
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            return true;
+        }
+        // immutable host weights do not need a host-side sync before or after async H2D on the split stream
+        if (!(input->flags & GGML_TENSOR_FLAG_INPUT) && sched->callback_copy == NULL) {
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            return false;
+        }
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
@@ -2363,6 +2473,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    int weight_prefetched_split = -1;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2395,9 +2506,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+
+        const bool split_weights_prefetched = (weight_prefetched_split == split_id);
+        if (split_weights_prefetched) {
+            split_backend->iface.prefetch_tensor_wait(split_backend);
+            weight_prefetched_split = -1;
+        }
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                if (split_weights_prefetched && ggml_backend_sched_can_prefetch_weight(sched, split_id, input)) {
+                    continue;
+                }
                 ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
@@ -2406,6 +2526,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
+            }
+            // overlap next split's host weight DMA on the dedicated H2D stream with this split's compute
+            if (split_id + 1 < sched->n_splits) {
+                struct ggml_backend_sched_split * next_split = &splits[split_id + 1];
+                for (int input_id = 0; input_id < next_split->n_inputs; input_id++) {
+                    struct ggml_tensor * input = next_split->inputs[input_id];
+                    if (ggml_backend_sched_can_prefetch_weight(sched, split_id + 1, input) &&
+                            sched->hv_tensor_requires_copy[hash_id(input)]) {
+                        struct ggml_tensor * input_cpy = next_split->input_copies[input_id * sched->n_copies + sched->cur_copy];
+                        const int repack_layout = ggml_backend_sched_get_repack_layout(input);
+                        if (repack_layout != GGML_REPACK_LAYOUT_NONE) {
+                            split_backend->iface.set_repacked_tensor_async(split_backend, input_cpy, input->data, ggml_nbytes(input), repack_layout, true);
+                        } else {
+                            split_backend->iface.prefetch_tensor_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                        }
+                        weight_prefetched_split = split_id + 1;
+                    }
+                }
+            }
+            if (sched->op_offload && sched->n_copies == 1 && split_backend->iface.prefetch_record_ready != NULL) {
+                split_backend->iface.prefetch_record_ready(split_backend);
             }
         } else {
             // similar to ggml_backend_compare_graph_backend

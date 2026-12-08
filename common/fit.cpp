@@ -664,6 +664,24 @@ static void common_params_fit_impl(
 
         size_t itbo = 0;
         for (size_t id = 0; id < nd; id++) {
+            if (hp_nex == 0 && ngl_per_device[id].n_part > 0) {
+                // for dense models, the partial layer sits at the CPU/GPU boundary (first layer assigned to this device)
+                for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
+                    if (itbo + 1 >= ntbo) {
+                        tensor_buft_overrides[itbo].pattern = nullptr;
+                        tensor_buft_overrides[itbo].buft    = nullptr;
+                        itbo++;
+                        mparams.tensor_buft_overrides = tensor_buft_overrides;
+                        throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
+                            + std::to_string(ntbo) + " is insufficient for model");
+                    }
+                    tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, ngl_per_device[id].overflow_type);
+                    tensor_buft_overrides[itbo].buft    = overflow_bufts[id];
+                    itbo++;
+                }
+                il0 += ngl_per_device[id].n_layer;
+                continue;
+            }
             il0 += ngl_per_device[id].n_full();
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
                 if (itbo + 1 >= ntbo) {
@@ -828,7 +846,46 @@ static void common_params_fit_impl(
             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
     }
-    if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
+    if (hp_nex == 0) {
+        // pack remaining VRAM on the boundary GPU with a partial dense layer (attn + up + gate -> attn + up -> attn)
+        uint32_t n_assigned_total = 0;
+        for (size_t id = 0; id < nd; id++) {
+            n_assigned_total += ngl_per_device[id].n_layer;
+        }
+        if (n_assigned_total < hp_ngl + 1) {
+            int id_boundary = -1;
+            for (int id = 0; id < (int) nd; id++) {
+                if (ngl_per_device[id].n_layer > 0) {
+                    id_boundary = id;
+                    break;
+                }
+            }
+            if (id_boundary >= 0 && (size_t(id_boundary) < nd - 1 || ngl_per_device[id_boundary].n_layer >= 1)) {
+                const common_layer_fraction_t fracs[3] = {
+                    LAYER_FRACTION_GATE,
+                    LAYER_FRACTION_UP,
+                    LAYER_FRACTION_ATTN,
+                };
+                for (common_layer_fraction_t frac : fracs) {
+                    std::vector<ngl_t> ngl_test = ngl_per_device;
+                    ngl_test[id_boundary].n_layer += 1;
+                    ngl_test[id_boundary].n_part   = 1;
+                    ngl_test[id_boundary].overflow_type = frac;
+                    const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_test, overflow_bufts);
+                    if (mem_test[id_boundary] <= targets[id_boundary]) {
+                        ngl_per_device = ngl_test;
+                        mem            = mem_test;
+                        LOG_TRC("%s: packed partial dense boundary layer on device %d (overflow_type=%d, mem=%" PRId64 " MiB)\n",
+                            __func__, id_boundary, int(frac), mem[id_boundary]/MiB);
+                        break;
+                    }
+                }
+            }
+        }
+        set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        return;
+    }
+    if (global_surplus_cpu_moe <= 0) {
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
         return;
     }

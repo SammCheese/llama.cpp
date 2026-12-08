@@ -98,3 +98,44 @@ private:
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// RAII wrapper for in-place page-locking of mmap'd host weight tensors (shared budget with llama_moe_cache)
+class llama_host_pins {
+public:
+    llama_host_pins();
+    ~llama_host_pins();
+
+    // page-lock host-resident dense weight matrices for faster async H2D op_offload transfers
+    size_t pin_dense(const llama_model & model, const std::vector<ggml_backend_t> & backends);
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
+
+using llama_host_pins_ptr = std::unique_ptr<llama_host_pins>;
+
+// caches extra CPU-resident dense FFN weights in spare/borrowed GPU VRAM during decode,
+// releasing the buffer during large prefills so big -ub compute buffers fit without OOM
+class llama_dense_cache {
+public:
+    llama_dense_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends);
+    ~llama_dense_cache();
+
+    ggml_tensor * get(ggml_tensor * host_w) const;
+
+    bool   empty() const;
+    bool   is_borrowed() const;
+    int64_t max_cached_tokens() const;
+
+    void borrow_release();
+    void borrow_restore();
+
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
+
+using llama_dense_cache_ptr = std::unique_ptr<llama_dense_cache>;

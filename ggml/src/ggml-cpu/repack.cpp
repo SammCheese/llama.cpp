@@ -4550,6 +4550,7 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
+    virtual int repack_layout() const = 0;
 };
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
@@ -4923,6 +4924,21 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                        (int) NB_COLS, (int) INTER_SIZE);
         return ggml::cpu::repack::repack<BLOC_TYPE, INTER_SIZE, NB_COLS>(t, data, data_size);
     }
+
+    int repack_layout() const override {
+        if constexpr (INTER_SIZE == 8 && NB_COLS == 8) {
+            if constexpr (std::is_same_v<BLOC_TYPE, block_q4_K>) {
+                return GGML_REPACK_LAYOUT_Q4_K_8x8;
+            } else if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K>) {
+                return GGML_REPACK_LAYOUT_Q6_K_8x8;
+            } else if constexpr (std::is_same_v<BLOC_TYPE, block_q4_0>) {
+                return GGML_REPACK_LAYOUT_Q4_0_8x8;
+            } else if constexpr (std::is_same_v<BLOC_TYPE, block_iq4_nl>) {
+                return GGML_REPACK_LAYOUT_IQ4_NL_8x8;
+            }
+        }
+        return GGML_REPACK_LAYOUT_NONE;
+    }
 };
 
 }  // namespace ggml::cpu::repack
@@ -5073,6 +5089,11 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q6_K) {
+        if (ggml_cpu_has_avx2()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &q6_K_8x8_q8_K;
+            }
+        }
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q6_K_8x8_q8_K;
@@ -5188,6 +5209,15 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
     GGML_UNUSED(buft);
 }
 
+static int ggml_backend_cpu_repack_buffer_get_repack_layout(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor) {
+    GGML_UNUSED(buffer);
+    if (tensor == nullptr || tensor->extra == nullptr) {
+        return GGML_REPACK_LAYOUT_NONE;
+    }
+    const auto * traits = (const ggml::cpu::repack::tensor_traits_base *) tensor->extra;
+    return traits->repack_layout();
+}
+
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
 
@@ -5195,12 +5225,19 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
         return nullptr;
     }
 
-    buffer->buft              = buft;
-    buffer->iface.init_tensor = ggml_backend_cpu_repack_buffer_init_tensor;
-    buffer->iface.set_tensor  = ggml_backend_cpu_repack_buffer_set_tensor;
-    buffer->iface.get_tensor  = nullptr;
-    buffer->iface.cpy_tensor  = nullptr;
+    buffer->buft                    = buft;
+    buffer->iface.init_tensor       = ggml_backend_cpu_repack_buffer_init_tensor;
+    buffer->iface.set_tensor        = ggml_backend_cpu_repack_buffer_set_tensor;
+    buffer->iface.get_tensor        = nullptr;
+    buffer->iface.cpy_tensor        = nullptr;
+    buffer->iface.get_repack_layout = ggml_backend_cpu_repack_buffer_get_repack_layout;
     return buffer;
+}
+
+static size_t ggml_backend_cpu_repack_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    // keep each CPU_REPACK buffer <= 2 GiB on tensor boundaries so cudaHostRegister can pin whole buffers cleanly
+    return 2ull * 1024 * 1024 * 1024;
 }
 
 static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -5265,7 +5302,7 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                            /* .alloc_buffer         = */ ggml_backend_cpu_repack_buffer_type_alloc_buffer,
                            /* .alloc_buffer_n       = */ nullptr,
                            /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
-                           /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
+                           /* .get_max_size         = */ ggml_backend_cpu_repack_buffer_type_get_max_size,
                            /* .get_alloc_size       = */ nullptr,  // defaults to ggml_nbytes
                            /* .get_alloc_size_n     = */ NULL,
                            /* .is_host              = */ nullptr,

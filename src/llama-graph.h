@@ -24,6 +24,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_dense_cache;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -917,6 +918,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_dense_cache      * dense_cache;
     const std::vector<std::vector<float>> * parallel_branch_cvecs = nullptr;
     const std::vector<ggml_tensor *>      * moe_router_sim        = nullptr;
     ggml_tensor                           * moe_cumsum_mat        = nullptr;
@@ -1212,6 +1214,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_dense_cache      * dense_cache;
     const std::vector<std::vector<float>> * parallel_branch_cvecs = nullptr;
     const std::vector<ggml_tensor *>      * moe_router_sim        = nullptr;
     ggml_tensor                           * moe_cumsum_mat        = nullptr;

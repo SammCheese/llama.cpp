@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_dense_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -366,6 +367,7 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    llama_dense_cache_ptr dense_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
@@ -453,6 +455,8 @@ private:
     };
 
     copy_experts_info copy_experts;
+
+    llama_host_pins_ptr dense_host_pins;
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

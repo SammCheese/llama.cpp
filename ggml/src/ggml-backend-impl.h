@@ -47,6 +47,15 @@ extern "C" {
     // Backend buffer
     //
 
+    // layout identifiers for host-accessible repacked weight buffers (CPU_REPACK) that a GPU backend can un-repack on stream
+    enum ggml_repack_layout {
+        GGML_REPACK_LAYOUT_NONE       = 0,
+        GGML_REPACK_LAYOUT_Q4_K_8x8   = 1,
+        GGML_REPACK_LAYOUT_Q6_K_8x8   = 2,
+        GGML_REPACK_LAYOUT_Q4_0_8x8   = 3,
+        GGML_REPACK_LAYOUT_IQ4_NL_8x8 = 4,
+    };
+
     // TODO: remove `set_tensor`, `get_tensor`, `set_tensor_2d`, `get_tensor_2d` and `cpy_tensor` from the buffer interface
     //       they are superseded by the `set_tensor_n`, `get_tensor_n`, `cpy_tensor_n` interface
     //       ref: https://github.com/ggml-org/llama.cpp/pull/30881#discussion_r4400299490
@@ -77,6 +86,8 @@ extern "C" {
         void         (*get_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors,       void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
         // (optional) batched tensor copies: returns true if all copies were performed, false if unsupported and no copies were performed
         bool         (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
+        // (optional) return non-zero enum ggml_repack_layout if buffer stores host-accessible repacked weights
+        int          (*get_repack_layout)(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor);
     };
 
     struct ggml_backend_buffer {
@@ -175,6 +186,15 @@ extern "C" {
 
         // (optional) batched asynchronous host-to-device tensor copies
         void (*set_tensor_batch_async)(ggml_backend_t backend, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_copies);
+
+        // (optional) overlapped host-to-device weight prefetch on a dedicated copy stream
+        void (*prefetch_tensor_async)(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+        void (*prefetch_tensor_wait) (ggml_backend_t backend);
+        void (*prefetch_record_ready)(ggml_backend_t backend);
+
+        // (optional) upload and un-repack a host-accessible repacked weight tensor on compute or prefetch stream
+        bool (*supports_repack_layout)   (ggml_backend_t backend, int layout);
+        void (*set_repacked_tensor_async)(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t size, int layout, bool use_prefetch_stream);
     };
 
     struct ggml_backend {

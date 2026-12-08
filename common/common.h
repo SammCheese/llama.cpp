@@ -653,6 +653,7 @@ struct common_params {
     int32_t  n_cpu_kv               = 0;     // keep KV cache of first N offloaded layers in CPU (ISWA prioritizes non-SWA layers)
     bool     cpu_p_cores            = false; // restrict CPU threads to physical performance cores (skip E-cores and SMT siblings)
     bool     moe_cache_borrow       = false; // borrow MoE cache VRAM during large prefills so big -ub chunks fit alongside a large MoE cache
+    bool     dense_borrow           = false; // cache extra CPU dense FFN layers in spare/borrowed VRAM during decode, releasing for large prefills
 
     int32_t  mtp_beam_width         = 1;     // entropy-gated MTP lookahead beam width (1 = disabled, 2..4 = active)
     int32_t  mtp_beam_depth         = 2;     // MTP lookahead continuation tokens per candidate branch (1..4)

@@ -867,6 +867,88 @@ struct moe_cache_pins {
         }
         return n_pinned;
     }
+
+    // page-lock host-accessible weight buffers (e.g. CPU_REPACK) in page-aligned chunks up to the shared RAM budget
+    size_t pin_buffers(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights) {
+        auto * pin_fn   = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+        auto * unpin_fn = (void (*)(void *))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+        if (pin_fn == nullptr || unpin_fn == nullptr) {
+            return 0;
+        }
+
+        // deduplicate backing buffers; each CPU_REPACK buffer is <= 2 GiB on tensor boundaries so no tensor straddles a registration
+        std::map<void *, size_t> unique_bufs;
+        for (const ggml_tensor * t : weights) {
+            if (!t || !t->buffer) {
+                continue;
+            }
+            void * base = ggml_backend_buffer_get_base(t->buffer);
+            size_t bsz  = ggml_backend_buffer_get_size(t->buffer);
+            if (base != nullptr && bsz > 0) {
+                unique_bufs.emplace(base, bsz);
+            }
+        }
+        if (unique_bufs.empty()) {
+            return 0;
+        }
+
+        table_t & tab = table();
+        std::lock_guard<std::mutex> lock(tab.mutex);
+
+        std::map<void *, size_t> ranges;
+        size_t n_bytes = 0;
+        for (const auto & [base, bsz] : unique_bufs) {
+            const auto key = std::make_pair(reg, base);
+            const auto it  = tab.entries.find(key);
+            if (it != tab.entries.end()) {
+                it->second.refs++;
+                handles.push_back(key);
+                ptrs.insert(base);
+            } else if (ranges.emplace(base, bsz).second) {
+                n_bytes += bsz;
+            }
+        }
+        if (ranges.empty()) {
+            return 0;
+        }
+
+        size_t ram_free;
+        size_t ram_total;
+        ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+        const size_t margin = 4ull*1024*1024*1024;
+        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+#ifdef _WIN32
+        size_t n_dev = 0;
+        for (const auto & d : model.devices) {
+            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
+                n_dev++;
+            }
+        }
+        if (n_dev > 1) {
+            budget /= n_dev;
+        }
+#endif
+        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
+        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+
+        size_t n_pinned = 0;
+        for (const auto & [ptr, size] : ranges) {
+            if (size > rem - n_pinned || !pin_fn(ptr, size)) {
+                break;
+            }
+            const auto key = std::make_pair(reg, ptr);
+            tab.entries.emplace(key, entry{ size, 1, unpin_fn });
+            handles.push_back(key);
+            ptrs.insert(ptr);
+            n_pinned += size;
+        }
+        tab.total_bytes += n_pinned;
+
+        if (n_pinned > 0) {
+            LLAMA_LOG_INFO("%s: pinned %.2f of %.2f MiB of repacked host weights in place\n", __func__, n_pinned/1024.0/1024.0, n_bytes/1024.0/1024.0);
+        }
+        return n_pinned;
+    }
 };
 
 }
@@ -2001,4 +2083,245 @@ void llama_moe_cache::borrow_release() {
 
 void llama_moe_cache::borrow_restore() {
     pimpl->borrow_restore();
+}
+
+struct llama_host_pins::impl {
+    moe_cache_pins pins;
+};
+
+llama_host_pins::llama_host_pins() : pimpl(std::make_unique<impl>()) {}
+llama_host_pins::~llama_host_pins() = default;
+
+size_t llama_host_pins::pin_dense(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+    ggml_backend_reg_t reg = nullptr;
+    for (ggml_backend_t b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        const auto dtype = ggml_backend_dev_type(dev);
+        if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            reg = ggml_backend_dev_backend_reg(dev);
+            break;
+        }
+    }
+    if (reg == nullptr) {
+        return 0;
+    }
+
+    std::vector<const ggml_tensor *> mmap_weights;
+    std::vector<const ggml_tensor *> repack_weights;
+    auto add_w = [&](const ggml_tensor * t) {
+        if (t == nullptr || t->data == nullptr || t->buffer == nullptr || ggml_nbytes(t) < 1024 * 1024) {
+            return;
+        }
+        if (ggml_backend_buffer_is_host(t->buffer)) {
+            mmap_weights.push_back(t);
+        } else {
+            const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+            if (bname != nullptr && std::strcmp(bname, "CPU_REPACK") == 0) {
+                repack_weights.push_back(t);
+            }
+        }
+    };
+
+    for (const auto & layer : model.layers) {
+        add_w(layer.wq);
+        add_w(layer.wk);
+        add_w(layer.wv);
+        add_w(layer.wo);
+        add_w(layer.wqkv);
+        add_w(layer.ffn_gate);
+        add_w(layer.ffn_up);
+        add_w(layer.ffn_down);
+        add_w(layer.ffn_up_shexp);
+        add_w(layer.ffn_gate_shexp);
+        add_w(layer.ffn_down_shexp);
+    }
+    add_w(model.output);
+
+    size_t n_pinned = 0;
+    if (!mmap_weights.empty() && model.load_mode() == LLAMA_LOAD_MODE_AUTO && !model.no_host()) {
+        const auto mappings = model.get_mappings();
+        if (!mappings.empty()) {
+            n_pinned += pimpl->pins.pin(model, reg, mmap_weights, mappings);
+        }
+    }
+    if (!repack_weights.empty()) {
+        n_pinned += pimpl->pins.pin_buffers(model, reg, repack_weights);
+    }
+    return n_pinned;
+}
+
+struct llama_dense_cache::impl {
+    ggml_backend_t             backend = nullptr;
+    ggml_backend_buffer_type_t buft    = nullptr;
+    std::vector<ggml_tensor *> host_weights;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> host_to_dev;
+    ggml_context_ptr           ctx;
+    ggml_backend_buffer_ptr    buf;
+    size_t                     buf_size = 0;
+    bool                       borrowed = false;
+
+    void alloc_and_upload() {
+        if (host_weights.empty() || backend == nullptr || buft == nullptr) {
+            return;
+        }
+        const ggml_init_params ip = {
+            /*.mem_size   =*/ (host_weights.size() + 4) * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx.reset(ggml_init(ip));
+        if (!ctx) {
+            throw std::runtime_error("llama_dense_cache: failed to create ggml context");
+        }
+        host_to_dev.clear();
+        std::vector<ggml_tensor *> dev_weights;
+        dev_weights.reserve(host_weights.size());
+        for (ggml_tensor * hw : host_weights) {
+            ggml_tensor * dw = ggml_dup_tensor(ctx.get(), hw);
+            ggml_format_name(dw, "dcache#%s", hw->name);
+            dev_weights.push_back(dw);
+            host_to_dev[hw] = dw;
+        }
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buf) {
+            ctx.reset();
+            host_to_dev.clear();
+            buf_size = 0;
+            borrowed = true;
+            LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB borrowable VRAM buffer\n", __func__, buf_size / 1024.0 / 1024.0);
+            return;
+        }
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        buf_size = ggml_backend_buffer_get_size(buf.get());
+
+        for (size_t i = 0; i < host_weights.size(); ++i) {
+            if (!ggml_backend_tensor_copy_weight_async(backend, host_weights[i], dev_weights[i])) {
+                ggml_backend_tensor_copy(host_weights[i], dev_weights[i]);
+            }
+        }
+        ggml_backend_synchronize(backend);
+        borrowed = false;
+    }
+
+    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+        ggml_backend_dev_t dev = nullptr;
+        for (ggml_backend_t b : backends) {
+            ggml_backend_dev_t d = ggml_backend_get_device(b);
+            const auto dtype = ggml_backend_dev_type(d);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                backend = b;
+                dev     = d;
+                buft    = ggml_backend_dev_buffer_type(d);
+                break;
+            }
+        }
+        if (backend == nullptr || dev == nullptr || buft == nullptr) {
+            return;
+        }
+
+        size_t free_bytes  = 0;
+        size_t total_bytes = 0;
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        const size_t margin = 256ull * 1024 * 1024;
+        if (free_bytes <= margin) {
+            return;
+        }
+        const size_t budget = free_bytes - margin;
+        const size_t align  = ggml_backend_buft_get_alignment(buft);
+
+        size_t used = 0;
+        auto try_add = [&](ggml_tensor * t) {
+            if (t == nullptr || t->data == nullptr || t->buffer == nullptr) {
+                return;
+            }
+            const bool is_host = ggml_backend_buffer_is_host(t->buffer);
+            bool is_repack = false;
+            if (!is_host) {
+                const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+                is_repack = (bname != nullptr && std::strcmp(bname, "CPU_REPACK") == 0);
+            }
+            if (!is_host && !is_repack) {
+                return;
+            }
+            if (ggml_needs_scale(t->type)) {
+                return;
+            }
+            const size_t sz = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
+            if (used + sz > budget) {
+                return;
+            }
+            host_weights.push_back(t);
+            used += sz;
+        };
+
+        // walk top-down from the CPU/GPU boundary so cached FFN layers stay adjacent to GPU layers
+        for (int il = (int) model.layers.size() - 1; il >= 0; --il) {
+            const auto & l = model.layers[il];
+            try_add(l.ffn_down);
+            try_add(l.ffn_up);
+            try_add(l.ffn_gate);
+        }
+
+        if (host_weights.empty()) {
+            return;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        alloc_and_upload();
+        const int64_t t1 = ggml_time_us();
+        if (!borrowed && buf) {
+            LLAMA_LOG_INFO("llama_dense_cache: cached %zu host FFN tensors (%.2f MiB) in borrowable %s VRAM in %.1f ms\n",
+                host_weights.size(), buf_size / 1024.0 / 1024.0, ggml_backend_buft_name(buft), (t1 - t0) / 1000.0);
+        }
+    }
+};
+
+llama_dense_cache::llama_dense_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends)
+    : pimpl(std::make_unique<impl>(model, backends)) {}
+
+llama_dense_cache::~llama_dense_cache() = default;
+
+ggml_tensor * llama_dense_cache::get(ggml_tensor * host_w) const {
+    if (pimpl->borrowed || host_w == nullptr || pimpl->host_to_dev.empty()) {
+        return host_w;
+    }
+    const auto it = pimpl->host_to_dev.find(host_w);
+    return it != pimpl->host_to_dev.end() ? it->second : host_w;
+}
+
+bool llama_dense_cache::empty() const {
+    return pimpl->host_weights.empty();
+}
+
+bool llama_dense_cache::is_borrowed() const {
+    return pimpl->borrowed;
+}
+
+int64_t llama_dense_cache::max_cached_tokens() const {
+    return 15;
+}
+
+void llama_dense_cache::borrow_release() {
+    if (pimpl->borrowed || !pimpl->buf) {
+        return;
+    }
+    pimpl->buf.reset();
+    pimpl->ctx.reset();
+    pimpl->host_to_dev.clear();
+    pimpl->borrowed = true;
+}
+
+void llama_dense_cache::borrow_restore() {
+    if (!pimpl->borrowed || pimpl->host_weights.empty()) {
+        return;
+    }
+    pimpl->alloc_and_upload();
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_dense_cache::memory_breakdown() const {
+    std::map<ggml_backend_buffer_type_t, size_t> res;
+    if (pimpl->buf && !pimpl->borrowed) {
+        res[pimpl->buft] += pimpl->buf_size;
+    }
+    return res;
 }

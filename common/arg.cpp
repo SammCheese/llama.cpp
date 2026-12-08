@@ -3305,6 +3305,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_BORROW"));
     add_opt(common_arg(
+        {"--dense-borrow"},
+        "cache extra CPU-resident dense FFN weights in spare/borrowed VRAM during decode and release them for large prefill compute buffers",
+        [](common_params & params) {
+            params.dense_borrow = true;
+        }
+    ).set_env("LLAMA_ARG_DENSE_BORROW"));
+    add_opt(common_arg(
         {"--mtp-beam-width"}, "N",
         string_format("entropy-gated MTP lookahead beam width, 1 = disabled, 2..4 = active (default: %d)", params.mtp_beam_width),
         [](common_params & params, int value) {

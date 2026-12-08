@@ -1851,6 +1851,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    dense_cache      (params.dense_cache),
     parallel_branch_cvecs (params.parallel_branch_cvecs),
     moe_router_sim   (params.moe_router_sim),
     moe_cumsum_mat   (params.moe_cumsum_mat),
@@ -1967,7 +1968,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+    ggml_tensor * w_mm   = (dense_cache && !dense_cache->is_borrowed()) ? dense_cache->get(w) : w;
+    ggml_tensor * res    = ggml_mul_mat_ext(ctx0, w_mm, cur_mm, get_weight_scale(w), get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);

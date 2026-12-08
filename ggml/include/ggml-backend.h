@@ -91,6 +91,8 @@ extern "C" {
     GGML_API void ggml_backend_tensor_set_2d_async   (ggml_backend_t backend,       struct ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
     GGML_API void ggml_backend_tensor_get_2d_async   (ggml_backend_t backend, const struct ggml_tensor * tensor,       void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data);
     GGML_API void ggml_backend_tensor_set_batch_async(ggml_backend_t backend, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_copies);
+    // upload a host or CPU_REPACK weight tensor onto dst_backend asynchronously (un-repacking on GPU when needed)
+    GGML_API bool ggml_backend_tensor_copy_weight_async(ggml_backend_t dst_backend, const struct ggml_tensor * src_host, struct ggml_tensor * dst_dev);
 
     // "offset" refers to the offset in tensor->data for setting/getting data
     GGML_API void ggml_backend_tensor_set   (      struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);

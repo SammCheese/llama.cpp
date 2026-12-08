@@ -454,6 +454,7 @@ extern "C" {
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool parallel_noise_dynamic; // re-seed orthogonal branch perturbations every token step (false = fixed subspace per branch)
         bool moe_cache_borrow;       // borrow MoE cache VRAM for large prefill compute buffers and restore it for decode
+        bool dense_borrow;           // cache extra CPU dense FFN layers in spare/borrowed VRAM during decode, releasing for large prefills
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

@@ -382,6 +382,7 @@ llama_context::llama_context(
 
     cparams.n_cpu_kv               = std::max<int32_t>(0, params.n_cpu_kv);
     cparams.moe_cache_borrow       = params.moe_cache_borrow;
+    cparams.dense_borrow           = params.dense_borrow;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -628,6 +629,11 @@ llama_context::llama_context(
                 ? std::min<int32_t>((int32_t) std::min<uint32_t>(hparams.n_expert, LLAMA_MAX_EXPERTS), cparams.moe_adaptive_k)
                 : 0;
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, max_k);
+        }
+
+        if (cparams.op_offload && !model.no_alloc() && !model.devices.empty()) {
+            dense_host_pins = std::make_unique<llama_host_pins>();
+            dense_host_pins->pin_dense(model, backend_ptrs);
         }
 
         // build optional MoE diversity similarity matrices and adaptive-K prefix-sum matrix
@@ -976,6 +982,14 @@ void llama_context::sched_reserve() {
         sched.reset();
         moe_cache->borrow_restore();
     }
+    if (dense_cache && dense_cache->is_borrowed()) {
+        gf_res_prev_active = nullptr;
+        for (auto & res : gf_res_prev) {
+            res->reset();
+        }
+        sched.reset();
+        dense_cache->borrow_restore();
+    }
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -985,6 +999,9 @@ void llama_context::sched_reserve() {
         // keep only the small decode compute buffer allocated alongside the MoE cache; large prefills borrow the cache VRAM
         const uint32_t max_cached = (uint32_t) std::max<int64_t>(1, moe_cache->max_cached_tokens());
         n_tokens = std::min(n_tokens, std::max(n_seqs, max_cached));
+    } else if (cparams.dense_borrow && !cparams.training && !model.no_alloc()) {
+        // reserve only decode compute buffer so dense_cache can occupy spare VRAM; large prefills borrow it
+        n_tokens = std::min(n_tokens, std::max<uint32_t>(n_seqs, 1));
     }
 
     const size_t max_nodes = this->graph_max_nodes();
@@ -1136,6 +1153,13 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    if (cparams.dense_borrow && !cparams.training && !model.no_alloc() && !dense_cache) {
+        dense_cache = std::make_unique<llama_dense_cache>(model, backend_ptrs);
+        if (dense_cache->empty()) {
+            dense_cache.reset();
+        }
+    }
 }
 
 void llama_context::synchronize() {
@@ -2144,6 +2168,41 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // free the large prefill compute buffer before restoring the MoE cache VRAM bank
             sched.reset();
             moe_cache->borrow_restore();
+            sched_new({
+                /*.max_nodes  =*/ graph_max_nodes(),
+                /*.parallel   =*/ cparams.pipeline_parallel,
+                /*.op_offload =*/ cparams.op_offload,
+            });
+        }
+    }
+
+    if (dense_cache && cparams.dense_borrow && !cparams.training) {
+        const bool want_borrow = (int64_t) ubatch.n_tokens > dense_cache->max_cached_tokens();
+        if (want_borrow && !dense_cache->is_borrowed()) {
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            gf_res_prev_active = nullptr;
+            for (auto & r : gf_res_prev) {
+                r->reset();
+            }
+            dense_cache->borrow_release();
+            sched.reset();
+            sched_new({
+                /*.max_nodes  =*/ graph_max_nodes(),
+                /*.parallel   =*/ cparams.pipeline_parallel,
+                /*.op_offload =*/ cparams.op_offload,
+            });
+        } else if (!want_borrow && dense_cache->is_borrowed()) {
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            gf_res_prev_active = nullptr;
+            for (auto & r : gf_res_prev) {
+                r->reset();
+            }
+            sched.reset();
+            dense_cache->borrow_restore();
             sched_new({
                 /*.max_nodes  =*/ graph_max_nodes(),
                 /*.parallel   =*/ cparams.pipeline_parallel,
@@ -3570,6 +3629,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.dense_cache =*/ dense_cache.get(),
         /*.parallel_branch_cvecs =*/ &parallel_branch_cvecs,
         /*.moe_router_sim =*/ moe_router_sim.empty() ? nullptr : &moe_router_sim,
         /*.moe_cumsum_mat =*/ moe_cumsum_mat,
@@ -4661,6 +4721,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    if (dense_cache) {
+        for (const auto & [buft, size] : dense_cache->memory_breakdown()) {
+            ret[buft].context += size;
+        }
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -4979,6 +5044,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.parallel_noise_dynamic      =*/ false,
         /*.moe_cache_borrow            =*/ false,
+        /*.dense_borrow                =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

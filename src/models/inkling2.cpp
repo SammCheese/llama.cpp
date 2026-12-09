@@ -383,28 +383,26 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_tensor * sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
 
-        ggml_tensor *& rel_bias = rel_bias_padded[layer.attn_rel_bias];
-        if (!rel_bias) {
-            rel_bias = ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+        // Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and backends can fuse them
+        ggml_build_forward_expand(gf, Rcur);
+        ggml_build_forward_expand(gf, sinks);
+
+        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+
+        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+        bias = ggml_sub(ctx0, bias, sinks);
+
+        // before the KV stores, so the attention stays with its KV cache under partial offload
+        ggml_build_forward_expand(gf, bias);
+
+        // one zero tensor per head count for the whole graph
+        ggml_tensor *& zero = zero_sinks[n_head];
+        if (!zero) {
+            zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
         }
-        ggml_tensor * bias = ggml_mul_mat(ctx0, rel_bias, Rcur);
-
-        if (n_tokens == 1) {
-            // single token: pass per-head sink logit directly instead of shifting all bias entries
-            sinks = ggml_reshape_1d(ctx0, sinks, n_head);
-        } else {
-            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
-
-            // one zero tensor per head count for the whole graph
-            ggml_tensor *& zero = zero_sinks[n_head];
-            if (!zero) {
-                zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
-            }
-            sinks = zero;
-        }
+        sinks = zero;
 
         cur = build_attn(inp,
                 nullptr, nullptr,

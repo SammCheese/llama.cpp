@@ -165,6 +165,22 @@ struct llama_memory_i {
         return false;
     }
 
+    virtual bool seq_has_mm(llama_seq_id seq_id) const {
+        GGML_UNUSED(seq_id);
+        return false;
+    }
+
+    virtual void vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) {
+        GGML_UNUSED(blind_seq);
+        GGML_UNUSED(src_seq);
+    }
+
+    virtual void vcd_blind_map_clear() {}
+
+    virtual void set_vision_swa_pin(bool pin) {
+        GGML_UNUSED(pin);
+    }
+
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 

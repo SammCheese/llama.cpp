@@ -3312,6 +3312,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DENSE_BORROW"));
     add_opt(common_arg(
+        {"--vision-attn-bias"}, "N",
+        string_format("PAI: additive attention logit bias on multimodal KV cells during decode, 0.0 = off, typical 0.5..2.0 (default: %.2f)", params.vision_attn_bias),
+        [](common_params & params, const std::string & value) {
+            params.vision_attn_bias = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_VISION_ATTN_BIAS"));
+    add_opt(common_arg(
+        {"--vision-swa-pin"},
+        "keep multimodal KV cells visible in SWA layers beyond the sliding window (default: false)",
+        [](common_params & params) {
+            params.vision_swa_pin = true;
+        }
+    ).set_env("LLAMA_ARG_VISION_SWA_PIN"));
+    add_opt(common_arg(
+        {"--vision-vcd-alpha"}, "N",
+        string_format("VCD: 1-pass batched visual contrastive decoding strength against image-masked logits, 0.0 = off, typical 0.5..1.0 (default: %.2f)", params.vision_vcd_alpha),
+        [](common_params & params, const std::string & value) {
+            params.vision_vcd_alpha = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_VISION_VCD_ALPHA"));
+    add_opt(common_arg(
+        {"--vision-vcd-beta"}, "N",
+        string_format("VCD: adaptive plausibility cutoff relative to max grounded probability in (0, 1] (default: %.2f)", params.vision_vcd_beta),
+        [](common_params & params, const std::string & value) {
+            params.vision_vcd_beta = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_VISION_VCD_BETA"));
+    add_opt(common_arg(
         {"--mtp-beam-width"}, "N",
         string_format("entropy-gated MTP lookahead beam width, 1 = disabled, 2..4 = active (default: %d)", params.mtp_beam_width),
         [](common_params & params, int value) {

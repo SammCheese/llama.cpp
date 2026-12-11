@@ -88,6 +88,11 @@ struct llama_cparams {
     bool     moe_cache_borrow;
     bool     dense_borrow;
 
+    float    vision_attn_bias;
+    bool     vision_swa_pin;
+    float    vision_vcd_alpha;
+    float    vision_vcd_beta;
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()

@@ -184,6 +184,22 @@ bool llama_memory_hybrid_iswa::seq_mask_set(llama_seq_id seq_id, const llama_pos
     return mem_attn->seq_mask_set(seq_id, ranges, n_ranges);
 }
 
+bool llama_memory_hybrid_iswa::seq_has_mm(llama_seq_id seq_id) const {
+    return mem_attn->seq_has_mm(seq_id);
+}
+
+void llama_memory_hybrid_iswa::vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) {
+    mem_attn->vcd_blind_map_set(blind_seq, src_seq);
+}
+
+void llama_memory_hybrid_iswa::vcd_blind_map_clear() {
+    mem_attn->vcd_blind_map_clear();
+}
+
+void llama_memory_hybrid_iswa::set_vision_swa_pin(bool pin) {
+    mem_attn->set_vision_swa_pin(pin);
+}
+
 llama_pos llama_memory_hybrid_iswa::seq_pos_min(llama_seq_id seq_id) const {
     // the min of the total cache is the max of the two caches' min values
     return std::max(mem_attn->seq_pos_min(seq_id), mem_recr->seq_pos_min(seq_id));

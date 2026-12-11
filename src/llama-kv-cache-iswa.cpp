@@ -151,6 +151,24 @@ bool llama_kv_cache_iswa::seq_mask_set(llama_seq_id seq_id, const llama_pos_rang
     return kv_base->seq_mask_set(seq_id, ranges, n_ranges);
 }
 
+bool llama_kv_cache_iswa::seq_has_mm(llama_seq_id seq_id) const {
+    return kv_base->seq_has_mm(seq_id) || kv_swa->seq_has_mm(seq_id);
+}
+
+void llama_kv_cache_iswa::vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) {
+    kv_base->vcd_blind_map_set(blind_seq, src_seq);
+    kv_swa ->vcd_blind_map_set(blind_seq, src_seq);
+}
+
+void llama_kv_cache_iswa::vcd_blind_map_clear() {
+    kv_base->vcd_blind_map_clear();
+    kv_swa ->vcd_blind_map_clear();
+}
+
+void llama_kv_cache_iswa::set_vision_swa_pin(bool pin) {
+    kv_swa->set_vision_swa_pin(pin);
+}
+
 llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
     // the base cache is a superset of the SWA cache, so we can just check the SWA cache
     return kv_swa->seq_pos_min(seq_id);

@@ -145,6 +145,11 @@ public:
 
     bool seq_mask_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) override;
 
+    bool seq_has_mm(llama_seq_id seq_id) const override;
+    void vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) override;
+    void vcd_blind_map_clear() override;
+    void set_vision_swa_pin(bool pin) override;
+
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
@@ -254,7 +259,7 @@ public:
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd = 0.0f, uint32_t adhd_seed = 0) const;
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd = 0.0f, uint32_t adhd_seed = 0, float vision_attn_bias = 0.0f, bool vision_swa_pin = false) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -362,6 +367,12 @@ private:
 
     // per-sequence reversible visible position ranges (empty = all positions visible)
     std::vector<llama_pos_ranges_t> seq_vis_ranges;
+
+    // ephemeral VCD blind sequence -> source sequence mapping (-1 = not a blind shadow sequence)
+    std::vector<llama_seq_id> vcd_blind_src;
+
+    // protect multimodal cells from SWA eviction in find_slot() when --vision-swa-pin is active
+    bool vision_swa_pin = false;
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
@@ -487,7 +498,7 @@ public:
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd = 0.0f, uint32_t adhd_seed = 0) const;
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd = 0.0f, uint32_t adhd_seed = 0, float vision_attn_bias = 0.0f, bool vision_swa_pin = false) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;

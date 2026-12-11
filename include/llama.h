@@ -435,6 +435,10 @@ extern "C" {
 
         int32_t  n_cpu_kv;               // number of GPU-eligible KV cache layers to keep in CPU RAM (0 = off; ISWA moves non-SWA layers first)
 
+        float    vision_attn_bias;       // PAI: additive attention logit bias on multimodal KV cells during decode (0.0 = off, typical 0.5..2.0)
+        float    vision_vcd_alpha;       // VCD: visual contrastive decoding strength against image-masked logits (0.0 = off, typical 0.5..1.0)
+        float    vision_vcd_beta;        // VCD: adaptive plausibility cutoff relative to max grounded prob (default: 0.1)
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
@@ -455,6 +459,7 @@ extern "C" {
         bool parallel_noise_dynamic; // re-seed orthogonal branch perturbations every token step (false = fixed subspace per branch)
         bool moe_cache_borrow;       // borrow MoE cache VRAM for large prefill compute buffers and restore it for decode
         bool dense_borrow;           // cache extra CPU dense FFN layers in spare/borrowed VRAM during decode, releasing for large prefills
+        bool vision_swa_pin;         // keep multimodal KV cells visible in SWA layers beyond the sliding window
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

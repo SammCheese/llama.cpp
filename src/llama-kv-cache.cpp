@@ -147,6 +147,7 @@ llama_kv_cache::llama_kv_cache(
     // by default, all sequence ids are mapped to the 0th stream
     seq_to_stream.resize(LLAMA_MAX_SEQ, 0);
     seq_vis_ranges.resize(LLAMA_MAX_SEQ);
+    vcd_blind_src.assign(LLAMA_MAX_SEQ, -1);
 
     if (n_stream > 1) {
         seq_to_stream.resize(n_stream, 0);
@@ -683,6 +684,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             }
 
             v_cells[s1].pos_set(i, pos);
+            v_cells[s1].mm_set(i, v_cells[s0].mm_get(i));
             v_cells[s1].seq_add(i, seq_id_dst);
 
             if (shift != 0) {
@@ -772,6 +774,42 @@ bool llama_kv_cache::seq_mask_set(llama_seq_id seq_id, const llama_pos_range * r
     }
 
     return true;
+}
+
+bool llama_kv_cache::seq_has_mm(llama_seq_id seq_id) const {
+    if (other) {
+        return other->seq_has_mm(seq_id);
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
+    return v_cells[seq_to_stream[seq_id]].seq_has_mm(seq_id);
+}
+
+void llama_kv_cache::vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) {
+    if (other) {
+        other->vcd_blind_map_set(blind_seq, src_seq);
+        return;
+    }
+    if (blind_seq >= 0 && (size_t) blind_seq < vcd_blind_src.size()) {
+        vcd_blind_src[blind_seq] = src_seq;
+    }
+}
+
+void llama_kv_cache::vcd_blind_map_clear() {
+    if (other) {
+        other->vcd_blind_map_clear();
+        return;
+    }
+    std::fill(vcd_blind_src.begin(), vcd_blind_src.end(), -1);
+}
+
+void llama_kv_cache::set_vision_swa_pin(bool pin) {
+    if (other) {
+        other->set_vision_swa_pin(pin);
+        return;
+    }
+    vision_swa_pin = pin;
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -1214,6 +1252,10 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         uint32_t n_tested = 0;
 
+        // when --vision-swa-pin is active on a non-full SWA cache, protect multimodal cells from SWA eviction;
+        // fall back to evicting oldest SWA-masked mm cells only if the cache would otherwise run out of slots
+        bool protect_mm = vision_swa_pin && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE;
+
         // for continuous slots, we test that all tokens in the ubatch fit, starting from the current head
         // for non-continuous slots, we test the tokens one by one
         const uint32_t n_test = cont ? n_tokens : 1;
@@ -1253,7 +1295,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     //    can_use = pos_cell >= pos;
                     //}
 
-                    if (!can_use) {
+                    if (!can_use && !(protect_mm && cells.mm_get(idx))) {
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
@@ -1261,7 +1303,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                             can_use = true;
                         }
                     }
-                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
+                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE && !(protect_mm && cells.mm_get(idx))) {
                     const llama_pos pos_cell = cells.pos_get(idx);
                     const auto &    seq_set  = cells.seq_get_all(idx);
 
@@ -1295,6 +1337,13 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             }
 
             if (n_tested >= cells.size()) {
+                if (protect_mm) {
+                    protect_mm = false;
+                    res.idxs[s].clear();
+                    n_tested = 0;
+                    head_cur = 0;
+                    continue;
+                }
                 //LLAMA_LOG_ERROR("%s: failed to find a slot for %d tokens\n", __func__, n_tokens);
                 return { };
             }
@@ -1350,6 +1399,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             cells.pos_set(idx, ubatch.pos[i]);
 
+            const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
+            cells.mm_set(idx, is_embd ? 1 : 0);
+
             if (ubatch.is_pos_2d() || ubatch.token || hparams.ple_n_heads > 0) {
                 llama_kv_cell_ext ext;
 
@@ -1357,8 +1409,6 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                     ext.x = ubatch.pos[i + ubatch.n_tokens*2];
                     ext.y = ubatch.pos[i + ubatch.n_tokens];
                 }
-
-                const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
 
                 if (!is_embd) {
                     ext.tok = ubatch.token[i];
@@ -1944,6 +1994,10 @@ struct args_set_input_attn_mask {
 
     float    adhd;
     uint32_t adhd_seed;
+
+    float    vision_attn_bias;
+    bool     vision_swa_pin;
+    const llama_seq_id * vcd_blind_src;
 };
 
 static inline uint32_t adhd_hash(uint32_t x) {
@@ -2002,7 +2056,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
-            const auto & vis   = seq_vis_ranges[seq_id];
+            const llama_seq_id vcd_src = args.vcd_blind_src ? args.vcd_blind_src[seq_id] : -1;
+            const bool is_vcd_blind = (vcd_src >= 0);
+            const auto & vis   = seq_vis_ranges[is_vcd_blind ? vcd_src : seq_id];
 
             // shared mask rows: every query of the sequence uses the row of its first token
             const uint32_t iq = args.block_uniform ? seq_first[seq_id] : i;
@@ -2015,6 +2071,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
 
             const uint64_t idst = n_kv*i;
+
+            // PAI: boost attention logits to multimodal KV cells during causal text queries
+            const bool use_pai = !alibi && !is_vcd_blind && args.vision_attn_bias != 0.0f && causal &&
+                ubatch->token != nullptr && !ubatch->is_mixed();
 
             // ADHD soft working-memory fog and drifting hyperfocus anchor (decode-only, sinks and local window stay intact)
             const bool use_adhd = !alibi && args.adhd > 0.0f && ubatch->n_tokens == 1 && p1 > 18;
@@ -2077,15 +2137,32 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     goto skip;
                 }
 
-                // mask the token if not the same sequence
-                if (!cells.seq_has(j, seq_id)) {
-                    goto skip;
-                }
+                // mask the token if not the same sequence (or VCD blind shadow masking multimodal cells)
+                if (is_vcd_blind) {
+                    const bool own_cell = cells.seq_has(j, seq_id);
+                    const bool src_cell = cells.seq_has(j, vcd_src);
+                    if (!own_cell && !src_cell) {
+                        goto skip;
+                    }
+                    p0 = cells.pos_get(j);
+                    if (!own_cell) {
+                        if (cells.mm_get(j) || p0 >= seq_pos_min[seq_id]) {
+                            goto skip;
+                        }
+                        if (!vis.empty() && !llama_pos_in_ranges(vis, p0)) {
+                            goto skip;
+                        }
+                    }
+                } else {
+                    if (!cells.seq_has(j, seq_id)) {
+                        goto skip;
+                    }
 
-                p0 = cells.pos_get(j);
+                    p0 = cells.pos_get(j);
 
-                if (!vis.empty() && !llama_pos_in_ranges(vis, p0)) {
-                    goto skip;
+                    if (!vis.empty() && !llama_pos_in_ranges(vis, p0)) {
+                        goto skip;
+                    }
                 }
 
                 if (!alibi) {
@@ -2119,28 +2196,34 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (swa) {
                     // see llama_non_causal_type
                     const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
-                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    const bool pin_mm  = !is_vcd_blind && args.vision_swa_pin && cells.mm_get(j);
+                    if (!in_span && !pin_mm && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
                         goto skip;
                     }
                 }
 
                 if (alibi) {
                     data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
-                } else if (use_adhd && p0 >= 8 && p1 - p0 > 10) {
+                } else if ((use_adhd && p0 >= 8 && p1 - p0 > 10) || (use_pai && cells.mm_get(j))) {
                     float bias = 0.0f;
-                    if (adhd_p_anchor >= 0 && p0 >= adhd_p_anchor && p0 < adhd_p_anchor + 6) {
-                        bias += std::min(3.8f, 2.2f * args.adhd);
-                    } else {
-                        const uint32_t chunk = (uint32_t) (p0 / 5);
-                        const uint32_t h = adhd_hash(args.adhd_seed ^ ((uint32_t) seq_id * 0x9e3779b9u) ^ (adhd_fog_epoch * 0x85ebca6bu) ^ (chunk * 0xc2b2ae35u));
-                        const float u = (float) (h & 0xffffu) * (1.0f / 65536.0f);
-                        const float fog_p = std::min(0.55f, 0.35f * args.adhd);
-                        if (u < fog_p * 0.30f) {
-                            bias -= std::min(7.5f, 4.5f * args.adhd);
-                        } else if (u < fog_p) {
-                            bias -= std::min(5.0f, 2.2f * args.adhd);
+                    if (use_pai && cells.mm_get(j)) {
+                        bias += args.vision_attn_bias;
+                    }
+                    if (use_adhd && p0 >= 8 && p1 - p0 > 10) {
+                        if (adhd_p_anchor >= 0 && p0 >= adhd_p_anchor && p0 < adhd_p_anchor + 6) {
+                            bias += std::min(3.8f, 2.2f * args.adhd);
+                        } else {
+                            const uint32_t chunk = (uint32_t) (p0 / 5);
+                            const uint32_t h = adhd_hash(args.adhd_seed ^ ((uint32_t) seq_id * 0x9e3779b9u) ^ (adhd_fog_epoch * 0x85ebca6bu) ^ (chunk * 0xc2b2ae35u));
+                            const float u = (float) (h & 0xffffu) * (1.0f / 65536.0f);
+                            const float fog_p = std::min(0.55f, 0.35f * args.adhd);
+                            if (u < fog_p * 0.30f) {
+                                bias -= std::min(7.5f, 4.5f * args.adhd);
+                            } else if (u < fog_p) {
+                                bias -= std::min(5.0f, 2.2f * args.adhd);
+                            }
+                            bias += 0.45f * std::min(1.5f, args.adhd) * std::sin(0.08f * (float) (p1 - p0) + adhd_time_phase);
                         }
-                        bias += 0.45f * std::min(1.5f, args.adhd) * std::sin(0.08f * (float) (p1 - p0) + adhd_time_phase);
                     }
                     data[idst + c] = llama_cast<T>(bias);
                 } else {
@@ -2194,8 +2277,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd, uint32_t adhd_seed) const {
+void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd, uint32_t adhd_seed, float vision_attn_bias, bool vision_swa_pin) const {
     const auto & vis_ranges = other ? other->seq_vis_ranges : seq_vis_ranges;
+    const auto & blind_src  = other ? other->vcd_blind_src  : vcd_blind_src;
 
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -2258,6 +2342,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.block_uniform    =*/ attn_mask.block_uniform,
             /*.adhd             =*/ adhd,
             /*.adhd_seed        =*/ adhd_seed,
+            /*.vision_attn_bias =*/ vision_attn_bias,
+            /*.vision_swa_pin   =*/ vision_swa_pin,
+            /*.vcd_blind_src    =*/ blind_src.empty() ? nullptr : blind_src.data(),
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -3564,8 +3651,8 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
-void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd, uint32_t adhd_seed) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, adhd, adhd_seed);
+void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, float adhd, uint32_t adhd_seed, float vision_attn_bias, bool vision_swa_pin) const {
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, adhd, adhd_seed, vision_attn_bias, vision_swa_pin);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

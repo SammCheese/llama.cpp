@@ -331,7 +331,23 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    const bool is_aux_ctx =
+        params.ctx_other != nullptr ||
+        params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
+        model.arch == LLM_ARCH_GEMMA4_ASSISTANT ||
+        model.arch == LLM_ARCH_EAGLE3 ||
+        model.arch == LLM_ARCH_DFLASH;
+
+    cparams.vision_attn_bias       = std::clamp(params.vision_attn_bias, -10.0f, 10.0f);
+    cparams.vision_swa_pin         = params.vision_swa_pin;
+    cparams.vision_vcd_alpha       = is_aux_ctx ? 0.0f : std::clamp(params.vision_vcd_alpha, 0.0f, 3.0f);
+    cparams.vision_vcd_beta        = std::clamp(params.vision_vcd_beta, 1e-4f, 1.0f);
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    if (cparams.vision_vcd_alpha > 0.0f) {
+        cparams.n_outputs_max = std::max<uint32_t>(cparams.n_outputs_max,
+                std::min<uint32_t>(cparams.n_batch, std::max<uint32_t>(64u, 2u * cparams.n_outputs_max)));
+    }
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -394,17 +410,23 @@ llama_context::llama_context(
     cparams.moe_cache_borrow       = params.moe_cache_borrow;
     cparams.dense_borrow           = params.dense_borrow;
 
+    if (cparams.vision_vcd_alpha > 0.0f || (params.ctx_other != nullptr && params.ctx_other->cparams.kv_unified)) {
+        cparams.kv_unified = true;
+    }
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
-        if (!LLAMA_KV_ROWS_DISABLE) {
+        if (!LLAMA_KV_ROWS_DISABLE && !cparams.vision_swa_pin && cparams.vision_vcd_alpha == 0.0f) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
             cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
-            LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+            if (LLAMA_KV_ROWS_DISABLE) {
+                LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+            }
             cparams.auto_fkvr = false;
         }
     }
@@ -569,6 +591,9 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory && cparams.vision_swa_pin) {
+            memory->set_vision_swa_pin(true);
+        }
     }
 
     // init backends
@@ -1021,7 +1046,8 @@ void llama_context::sched_reserve() {
         n_tokens = std::min(n_tokens, std::max(n_seqs, max_cached));
     } else if (cparams.dense_borrow && !cparams.training && !model.no_alloc()) {
         // reserve only decode compute buffer so dense_cache can occupy spare VRAM; large prefills borrow it
-        n_tokens = std::min(n_tokens, std::max<uint32_t>(n_seqs, 1));
+        const uint32_t min_toks = cparams.vision_vcd_alpha > 0.0f ? 2u : 1u;
+        n_tokens = std::min(n_tokens, std::max<uint32_t>(n_seqs, min_toks));
     }
 
     const size_t max_nodes = this->graph_max_nodes();
@@ -1959,10 +1985,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (sampler && (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || cparams.vision_vcd_alpha > 0.0f)) {
         static bool warned = false;
         if (!warned) {
-            LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
+            LLAMA_LOG_WARN("%s: backend sampling not supported with %s; using CPU\n",
+                    __func__, cparams.vision_vcd_alpha > 0.0f ? "vision_vcd" : "SPLIT_MODE_TENSOR");
             warned = true;
         }
         if (sampling.samplers.count(seq_id) > 0) {
@@ -2554,6 +2581,72 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+static void apply_vcd_contrast(float * lg, const float * lb, const llama_vocab & vocab, float alpha, float beta) {
+    const int64_t n_vocab = vocab.n_tokens();
+    float max_g = -1e30f;
+    float max_b = -1e30f;
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        if (lg[v] > max_g) {
+            max_g = lg[v];
+        }
+        if (lb[v] > max_b) {
+            max_b = lb[v];
+        }
+    }
+
+    double sum_g = 0.0;
+    double sum_b = 0.0;
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        sum_g += std::exp((double) (lg[v] - max_g));
+        sum_b += std::exp((double) (lb[v] - max_b));
+    }
+
+    const float lse_g    = max_g + (float) std::log(std::max(sum_g, 1e-30));
+    const float lse_b    = max_b + (float) std::log(std::max(sum_b, 1e-30));
+    const float log_beta = std::log(std::clamp(beta, 1e-4f, 1.0f));
+    const float cutoff   = (max_g - lse_g) + log_beta;
+
+    // Soft-clamp per-token contrast so hard image-masking outliers cannot hijack confident tokens,
+    // and re-normalize the plausible subset back to its grounded probability mass so control/EOG
+    // tokens (<channel|>, <turn|>) keep their exact probability and sampling stays calibrated.
+    constexpr float max_delta = 2.0f;
+
+    std::vector<int32_t> plaus_idx;
+    plaus_idx.reserve(64);
+
+    double mass_g = 0.0;
+    float  max_c  = -1e30f;
+
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        const float lp_g = lg[v] - lse_g;
+        if (lp_g < cutoff || vocab.is_control((llama_token) v) || vocab.is_eog((llama_token) v)) {
+            lg[v] = lp_g;
+        } else {
+            const float lp_b  = lb[v] - lse_b;
+            const float delta = max_delta * std::tanh((lp_g - lp_b) / max_delta);
+            const float c     = lp_g + alpha * delta;
+            lg[v] = c;
+            mass_g += std::exp((double) lp_g);
+            if (c > max_c) {
+                max_c = c;
+            }
+            plaus_idx.push_back((int32_t) v);
+        }
+    }
+
+    if (!plaus_idx.empty() && mass_g > 0.0) {
+        double sum_c = 0.0;
+        for (int32_t v : plaus_idx) {
+            sum_c += std::exp((double) (lg[v] - max_c));
+        }
+        const float lse_c = max_c + (float) std::log(std::max(sum_c, 1e-30));
+        const float shift = (float) std::log(mass_g) - lse_c;
+        for (int32_t v : plaus_idx) {
+            lg[v] += shift;
+        }
+    }
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2581,6 +2674,136 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (has_state_row && !supports_state_row()) {
         LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
         return -1;
+    }
+
+    // Batched 1-pass VCD (Visual Contrastive Decoding): pair each grounded decode or speculative
+    // verification token with an image-masked blind shadow token in a single forward pass
+    const bool vcd_eligible_ctx =
+        !in_vcd_call &&
+        cparams.vision_vcd_alpha > 0.0f &&
+        !cparams.embeddings &&
+        cparams.causal_attn &&
+        cparams.ctx_other == nullptr &&
+        cparams.ctx_state_src == nullptr &&
+        batch_inp.n_embd == 0 &&
+        batch_inp.n_embd_state == 0 &&
+        batch_inp.state.empty() &&
+        !has_embd_row &&
+        !has_state_row &&
+        sampling.samplers.empty();
+
+    if (vcd_eligible_ctx && batch_inp.tokens.size() <= 32 &&
+            batch_inp.tokens.size() * 2 <= std::min(cparams.n_ubatch, cparams.n_outputs_max)) {
+        bool all_decode = true;
+        bool any_mm     = false;
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.has_embd || tok.has_state || tok.embd_row >= 0 || tok.state_row >= 0 || !tok.output || tok.seq_ids.size() != 1) {
+                all_decode = false;
+                break;
+            }
+            const llama_seq_id sid = *tok.seq_ids.begin();
+            if (sid < 0 || sid >= LLAMA_MAX_SEQ / 2) {
+                all_decode = false;
+                break;
+            }
+            if (memory->seq_has_mm(sid)) {
+                any_mm = true;
+            }
+        }
+
+        if (all_decode && any_mm) {
+            const size_t n_orig = batch_inp.tokens.size();
+            std::vector<std::pair<size_t, size_t>> vcd_pairs;
+            std::unordered_map<llama_seq_id, llama_seq_id> src_to_blind;
+            std::vector<llama_seq_id> blind_seqs;
+
+            llama_batch_ext batch_vcd(
+                    std::max<size_t>(batch_inp.n_tokens_max, n_orig * 2),
+                    batch_inp.n_embd_inp,
+                    batch_inp.n_embd_inp_enc,
+                    LLAMA_MAX_SEQ,
+                    batch_inp.mem,
+                    batch_inp.n_vocab,
+                    batch_inp.n_pos_per_embd);
+
+            batch_vcd.tokens = batch_inp.tokens;
+
+            for (size_t i = 0; i < n_orig; ++i) {
+                const llama_seq_id sid = *batch_vcd.tokens[i].seq_ids.begin();
+                if (!memory->seq_has_mm(sid)) {
+                    continue;
+                }
+                auto it = src_to_blind.find(sid);
+                llama_seq_id s_blind;
+                if (it == src_to_blind.end()) {
+                    s_blind = LLAMA_MAX_SEQ - 1 - (llama_seq_id) blind_seqs.size();
+                    src_to_blind[sid] = s_blind;
+                    blind_seqs.push_back(s_blind);
+                    memory->vcd_blind_map_set(s_blind, sid);
+                } else {
+                    s_blind = it->second;
+                }
+                llama_batch_ext::token btok = batch_vcd.tokens[i];
+                btok.seq_ids.clear();
+                btok.seq_ids.insert(s_blind);
+                btok.output = true;
+                const size_t blind_idx = batch_vcd.tokens.size();
+                batch_vcd.tokens.push_back(std::move(btok));
+                vcd_pairs.emplace_back(i, blind_idx);
+            }
+
+            const int32_t n_eval_before   = n_eval;
+            const int32_t n_p_eval_before = n_p_eval;
+            const int64_t t_eval_before   = t_eval_us;
+            const int64_t t_p_eval_before = t_p_eval_us;
+            const int64_t t0_us           = ggml_time_us();
+
+            in_vcd_call = true;
+            const int ret = decode(batch_vcd);
+            if (ret == 0) {
+                synchronize();
+            }
+            for (llama_seq_id s_blind : blind_seqs) {
+                memory->seq_rm(s_blind, -1, -1);
+            }
+            memory->vcd_blind_map_clear();
+            in_vcd_call = false;
+
+            const int64_t dt_us = ggml_time_us() - t0_us;
+            if (n_orig == 1) {
+                n_eval      = n_eval_before + 1;
+                t_eval_us   = t_eval_before + dt_us;
+                n_p_eval    = n_p_eval_before;
+                t_p_eval_us = t_p_eval_before;
+            } else {
+                n_p_eval    = n_p_eval_before + (int32_t) n_orig;
+                t_p_eval_us = t_p_eval_before + dt_us;
+                n_eval      = n_eval_before;
+                t_eval_us   = t_eval_before;
+            }
+
+            if (ret != 0) {
+                return ret;
+            }
+
+            for (const auto & [orig_idx, blind_idx] : vcd_pairs) {
+                float * lg       = get_logits_ith((int32_t) orig_idx);
+                const float * lb = get_logits_ith((int32_t) blind_idx);
+                if (lg && lb) {
+                    apply_vcd_contrast(lg, lb, model.vocab, cparams.vision_vcd_alpha, cparams.vision_vcd_beta);
+                }
+            }
+
+            // expose only the original K outputs to the caller so get_logits_ith(-1) returns the grounded+VCD row
+            n_outputs = (uint32_t) n_orig;
+            for (size_t i = n_orig; i < output_ids.size(); ++i) {
+                output_ids[i] = -1;
+            }
+            if (embd_batch_idxs.size() > n_orig) {
+                embd_batch_idxs.resize(n_orig);
+            }
+            return 0;
+        }
     }
 
     const auto & vocab   = model.vocab;
@@ -3141,6 +3364,121 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             for (uint32_t i = 0; i < n_outputs; ++i) {
                 output_ids[out_ids[i]] = i;
+            }
+        }
+    }
+
+    // End-of-prefill VCD for first generated token(s): run 1 blind shadow token per output sequence with mm cells
+    // skip if hidden-state extraction is active (MTP/EAGLE3/DFlash) so the shadow pass does not overwrite target states
+    const bool has_hidden_extract =
+        cparams.embeddings_nextn ||
+        cparams.embeddings_nextn_dev ||
+        cparams.embeddings_layer_inp_dev ||
+        std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool v) { return v; });
+
+    if (vcd_eligible_ctx && !has_hidden_extract && n_outputs > 0 && logits.data != nullptr) {
+        std::vector<size_t> prefill_vcd_idxs;
+        std::unordered_map<llama_seq_id, int> seq_out_cnt;
+        for (size_t i = 0; i < batch_inp.tokens.size(); ++i) {
+            const auto & tok = batch_inp.tokens[i];
+            if (tok.has_embd || tok.has_state || !tok.output || tok.seq_ids.size() != 1) {
+                continue;
+            }
+            const llama_seq_id sid = *tok.seq_ids.begin();
+            if (sid < 0 || sid >= LLAMA_MAX_SEQ / 2 || !memory->seq_has_mm(sid)) {
+                continue;
+            }
+            seq_out_cnt[sid]++;
+        }
+        for (size_t i = 0; i < batch_inp.tokens.size(); ++i) {
+            const auto & tok = batch_inp.tokens[i];
+            if (tok.has_embd || tok.has_state || !tok.output || tok.seq_ids.size() != 1) {
+                continue;
+            }
+            const llama_seq_id sid = *tok.seq_ids.begin();
+            auto it = seq_out_cnt.find(sid);
+            if (it != seq_out_cnt.end() && it->second == 1) {
+                prefill_vcd_idxs.push_back(i);
+            }
+        }
+
+        if (!prefill_vcd_idxs.empty()) {
+            synchronize();
+
+            // save original prefill logits and output mapping before running the 1-token blind shadow pass
+            const uint32_t saved_n_outputs = n_outputs;
+            std::vector<int32_t> saved_output_ids = output_ids;
+            std::vector<float> saved_logits((size_t) saved_n_outputs * n_vocab);
+            for (uint32_t o = 0; o < saved_n_outputs; ++o) {
+                std::memcpy(saved_logits.data() + (size_t) o * n_vocab, logits.data + (size_t) o * n_vocab, (size_t) n_vocab * sizeof(float));
+            }
+            for (const auto & [i0, i1] : output_swaps) {
+                for (int64_t v = 0; v < n_vocab; ++v) {
+                    std::swap(saved_logits[(size_t) i0 * n_vocab + v], saved_logits[(size_t) i1 * n_vocab + v]);
+                }
+            }
+            output_swaps.clear();
+
+            llama_batch_ext batch_blind(
+                    std::max<size_t>(prefill_vcd_idxs.size(), 1),
+                    batch_inp.n_embd_inp,
+                    batch_inp.n_embd_inp_enc,
+                    LLAMA_MAX_SEQ,
+                    batch_inp.mem,
+                    batch_inp.n_vocab,
+                    batch_inp.n_pos_per_embd);
+
+            std::vector<llama_seq_id> blind_seqs;
+            for (size_t idx : prefill_vcd_idxs) {
+                const llama_seq_id sid = *batch_inp.tokens[idx].seq_ids.begin();
+                const llama_seq_id s_blind = LLAMA_MAX_SEQ - 1 - (llama_seq_id) blind_seqs.size();
+                llama_batch_ext::token btok = batch_inp.tokens[idx];
+                btok.seq_ids.clear();
+                btok.seq_ids.insert(s_blind);
+                btok.output = true;
+                batch_blind.tokens.push_back(std::move(btok));
+                blind_seqs.push_back(s_blind);
+                memory->vcd_blind_map_set(s_blind, sid);
+            }
+
+            const int32_t n_eval_before   = n_eval;
+            const int32_t n_p_eval_before = n_p_eval;
+            const int64_t t_eval_before   = t_eval_us;
+            const int64_t t_p_eval_before = t_p_eval_us;
+
+            in_vcd_call = true;
+            const int bret = decode(batch_blind);
+            if (bret == 0) {
+                synchronize();
+            }
+            for (llama_seq_id s_blind : blind_seqs) {
+                memory->seq_rm(s_blind, -1, -1);
+            }
+            memory->vcd_blind_map_clear();
+            in_vcd_call = false;
+
+            n_eval      = n_eval_before;
+            n_p_eval    = n_p_eval_before;
+            t_eval_us   = t_eval_before;
+            t_p_eval_us = t_p_eval_before;
+
+            if (bret == 0) {
+                for (size_t k = 0; k < prefill_vcd_idxs.size(); ++k) {
+                    const int32_t orig_out = saved_output_ids[prefill_vcd_idxs[k]];
+                    const float * lb       = get_logits_ith((int32_t) k);
+                    if (orig_out >= 0 && (uint32_t) orig_out < saved_n_outputs && lb) {
+                        apply_vcd_contrast(saved_logits.data() + (size_t) orig_out * n_vocab, lb, model.vocab,
+                                cparams.vision_vcd_alpha, cparams.vision_vcd_beta);
+                    }
+                }
+            }
+
+            // restore saved (and VCD-contrasted) prefill logits and output mapping
+            if (output_reserve(saved_n_outputs) >= saved_n_outputs) {
+                std::memcpy(logits.data, saved_logits.data(), saved_logits.size() * sizeof(float));
+                output_ids = std::move(saved_output_ids);
+                n_outputs  = saved_n_outputs;
+                output_swaps.clear();
             }
         }
     }
@@ -5058,6 +5396,9 @@ llama_context_params llama_context_default_params() {
         /*.adhd                        =*/ 0.0f,
         /*.adhd_seed                   =*/ LLAMA_DEFAULT_SEED,
         /*.n_cpu_kv                    =*/ 0,
+        /*.vision_attn_bias            =*/ 0.0f,
+        /*.vision_vcd_alpha            =*/ 0.0f,
+        /*.vision_vcd_beta             =*/ 0.1f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -5069,6 +5410,7 @@ llama_context_params llama_context_default_params() {
         /*.parallel_noise_dynamic      =*/ false,
         /*.moe_cache_borrow            =*/ false,
         /*.dense_borrow                =*/ false,
+        /*.vision_swa_pin              =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

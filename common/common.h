@@ -660,6 +660,11 @@ struct common_params {
     bool     moe_cache_borrow       = false; // borrow MoE cache VRAM during large prefills so big -ub chunks fit alongside a large MoE cache
     bool     dense_borrow           = false; // cache extra CPU dense FFN layers in spare/borrowed VRAM during decode, releasing for large prefills
 
+    float    vision_attn_bias       = 0.0f;  // PAI: additive attention logit bias on multimodal KV cells during decode (0.0 = off)
+    bool     vision_swa_pin         = false; // keep multimodal KV cells visible in SWA layers beyond sliding_window
+    float    vision_vcd_alpha       = 0.0f;  // VCD: visual contrastive decoding strength against image-masked logits (0.0 = off)
+    float    vision_vcd_beta        = 0.1f;  // VCD: adaptive plausibility cutoff relative to max grounded probability
+
     int32_t  mtp_beam_width         = 1;     // entropy-gated MTP lookahead beam width (1 = disabled, 2..4 = active)
     int32_t  mtp_beam_depth         = 2;     // MTP lookahead continuation tokens per candidate branch (1..4)
     float    mtp_beam_entropy       = 0.75f; // minimum next-token Shannon entropy (nats) to trigger lookahead beam

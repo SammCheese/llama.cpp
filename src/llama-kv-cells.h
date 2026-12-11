@@ -104,6 +104,7 @@ public:
             ext[i].reset();
             shift[i] =  0;
             seq[i].reset();
+            mm[i]    =  0;
         }
 
         has_shift = false;
@@ -113,6 +114,7 @@ public:
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
+            seq_mm_count[s] = 0;
         }
     }
 
@@ -133,6 +135,7 @@ public:
         ext.resize(n);
         shift.resize(n);
         seq.resize(n);
+        mm.resize(n);
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_bits[s].clear();
@@ -202,6 +205,7 @@ public:
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
+            res.mm[j]  = mm[idx];
 
             assert(shift[idx] == 0);
         }
@@ -221,6 +225,7 @@ public:
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
+            res.mm[j]  = mm[idx];
 
             assert(shift[idx] == 0);
         }
@@ -250,6 +255,7 @@ public:
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
+            mm[idx]  = other.mm[j];
 
             if (pos[idx] != -1) {
                 seq_pos_add(i + j);
@@ -281,6 +287,7 @@ public:
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
+            mm[idx]  = other.mm[j];
 
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
@@ -301,6 +308,7 @@ public:
         pos[i] = -1;
         ext[i].reset();
         shift[i] = 0;
+        mm[i] = 0;
 
         used.erase(i);
     }
@@ -320,6 +328,7 @@ public:
             pos[i] = -1;
             ext[i].reset();
             shift[i] = 0;
+            mm[i] = 0;
 
             used.erase(i);
 
@@ -371,6 +380,7 @@ public:
             pos[i] = -1;
             ext[i].reset();
             shift[i] = 0;
+            mm[i] = 0;
 
             used.erase(i);
 
@@ -461,6 +471,37 @@ public:
         assert(seq_id < LLAMA_MAX_SEQ);
 
         return seq_pos[seq_id].size();
+    }
+
+    void mm_set(uint32_t i, uint8_t v) {
+        assert(i < mm.size());
+        if (mm[i] == v) {
+            return;
+        }
+        if (pos[i] != -1) {
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                if (seq[i].test(s)) {
+                    if (v) {
+                        seq_mm_count[s]++;
+                    } else {
+                        assert(seq_mm_count[s] > 0);
+                        seq_mm_count[s]--;
+                    }
+                }
+            }
+        }
+        mm[i] = v;
+    }
+
+    uint8_t mm_get(uint32_t i) const {
+        assert(i < mm.size());
+        return mm[i];
+    }
+
+    bool seq_has_mm(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+        return seq_mm_count[seq_id] > 0;
     }
 
     // number of cells that contain seq_id at a position >= p_min
@@ -692,6 +733,10 @@ private:
     // the bitset seq[i] tells us which sequences are currently occupying the i-th cell
     std::vector<seq_set_t> seq;
 
+    // 1 if cell i was populated from multimodal embedding input (ubatch.embd), 0 for text tokens
+    std::vector<uint8_t> mm;
+    uint32_t seq_mm_count[LLAMA_MAX_SEQ] = {};
+
     // the set seq_pos[s] holds one (pos, cell) pair per cell that carries sequence s, ordered by position
     // this way seq_pos[s].begin() and seq_pos[s].rbegin() give us the min/max positions currently in the cache
     // and upper_bound() on a position finds the nearest cell of the sequence in logarithmic time
@@ -714,6 +759,10 @@ private:
         GGML_UNUSED(n);
 
         seq_bits[s][i/64] &= ~(1ull << (i%64));
+        if (mm[i]) {
+            assert(seq_mm_count[s] > 0);
+            seq_mm_count[s]--;
+        }
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
@@ -724,6 +773,9 @@ private:
         }
 
         seq_bits[s][i/64] |= 1ull << (i%64);
+        if (mm[i]) {
+            seq_mm_count[s]++;
+        }
     }
 
     // remove cell i

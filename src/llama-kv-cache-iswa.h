@@ -79,6 +79,11 @@ public:
 
     bool seq_mask_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) override;
 
+    bool seq_has_mm(llama_seq_id seq_id) const override;
+    void vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) override;
+    void vcd_blind_map_clear() override;
+    void set_vision_swa_pin(bool pin) override;
+
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 

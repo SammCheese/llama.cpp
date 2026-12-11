@@ -2002,6 +2002,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_cpu_kv               = params.n_cpu_kv;
     cparams.moe_cache_borrow       = params.moe_cache_borrow;
     cparams.dense_borrow           = params.dense_borrow;
+    cparams.vision_attn_bias       = params.vision_attn_bias;
+    cparams.vision_swa_pin         = params.vision_swa_pin;
+    cparams.vision_vcd_alpha       = params.vision_vcd_alpha;
+    cparams.vision_vcd_beta        = params.vision_vcd_beta;
 
     return cparams;
 }

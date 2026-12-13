@@ -3904,7 +3904,11 @@ ggml_cgraph * llama_context::graph_reserve(
     GGML_ASSERT(n_outputs >= 1);
 
     if (n_tokens % n_seqs != 0) {
+        const uint32_t n_tokens_orig = n_tokens;
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
+        if (n_outputs == n_tokens_orig || cparams.embeddings) {
+            n_outputs = n_tokens;
+        }
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 

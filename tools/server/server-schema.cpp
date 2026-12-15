@@ -103,6 +103,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_num("top_n_sigma", params.sampling.top_n_sigma))
         ->set_desc("Keep tokens within n standard deviations of the top token logit (< 0 = disabled)"));
 
+    add((new field_num("smoothing_factor", params.sampling.smoothing_factor))
+        ->set_limits(0.0f, std::numeric_limits<float>::infinity())
+        ->set_desc("Smooth sampling sigmoid steepness factor (0 = disabled, typical 2.5..7.5)"));
+
     add((new field_num("xtc_probability", params.sampling.xtc_probability))
         ->set_limits(0.0f, 1.0f)
         ->set_desc("Set the chance for token removal via XTC sampler (0 = disabled)"));

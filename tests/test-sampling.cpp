@@ -222,6 +222,92 @@ static void test_top_n_sigma(const std::vector<float> & probs, const std::vector
     tester.check();
 }
 
+static void test_smooth() {
+    const std::vector<float> logits = { -10.0f, -2.0f, 0.0f, 5.0f, 9.0f, 10.0f, -INFINITY };
+
+    // k <= 0 is a no-op
+    for (float k : { -1.0f, 0.0f }) {
+        std::vector<llama_token_data> cur;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            cur.push_back({ (llama_token) i, logits[i], 0.0f });
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        auto * smpl = llama_sampler_init_smooth(k);
+        llama_sampler_apply(smpl, &cur_p);
+        llama_sampler_free(smpl);
+        for (size_t i = 0; i < logits.size(); ++i) {
+            if (std::isfinite(logits[i])) {
+                GGML_ASSERT(std::fabs(cur[i].logit - logits[i]) < 1e-6f);
+            } else {
+                GGML_ASSERT(cur[i].logit == -INFINITY);
+            }
+        }
+    }
+
+    // k = 5.0 matches two-pass sigmoid normalization/rescaling, preserves endpoints, order, and -INFINITY
+    {
+        const float k = 5.0f;
+        std::vector<llama_token_data> cur;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            cur.push_back({ (llama_token) i, logits[i], 0.0f });
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        auto * smpl = llama_sampler_init_smooth(k);
+        llama_sampler_apply(smpl, &cur_p);
+        llama_sampler_free(smpl);
+
+        // Reference two-pass computation (kalomaze smooth-sampling-v1)
+        const float min_l = -10.0f;
+        const float max_l =  10.0f;
+        std::vector<float> ref(6);
+        float new_min =  INFINITY;
+        float new_max = -INFINITY;
+        for (size_t i = 0; i < 6; ++i) {
+            const float u = (logits[i] - min_l) / (max_l - min_l);
+            const float s = 1.0f / (1.0f + std::exp(-k * (u - 0.5f)));
+            ref[i] = s * (max_l - min_l) + min_l;
+            new_min = std::min(new_min, ref[i]);
+            new_max = std::max(new_max, ref[i]);
+        }
+        for (size_t i = 0; i < 6; ++i) {
+            ref[i] = (ref[i] - new_min) / (new_max - new_min) * (max_l - min_l) + min_l;
+            GGML_ASSERT(std::fabs(cur[i].logit - ref[i]) < 1e-4f);
+        }
+        GGML_ASSERT(std::fabs(cur[0].logit - min_l) < 1e-5f);
+        GGML_ASSERT(std::fabs(cur[5].logit - max_l) < 1e-5f);
+        GGML_ASSERT(cur[6].logit == -INFINITY);
+        // top gap (10.0 - 9.0 = 1.0) is compressed while low tail stays pushed down
+        GGML_ASSERT((cur[5].logit - cur[4].logit) < (logits[5] - logits[4]));
+        for (size_t i = 1; i < 6; ++i) {
+            GGML_ASSERT(cur[i].logit > cur[i - 1].logit);
+        }
+    }
+
+    // commutes with temperature scaling
+    {
+        const float k = 5.0f;
+        const float temp = 0.7f;
+        std::vector<llama_token_data> a, b;
+        for (size_t i = 0; i < 6; ++i) {
+            a.push_back({ (llama_token) i, logits[i], 0.0f });
+            b.push_back({ (llama_token) i, logits[i], 0.0f });
+        }
+        llama_token_data_array pa = { a.data(), a.size(), -1, false };
+        llama_token_data_array pb = { b.data(), b.size(), -1, false };
+        auto * s1 = llama_sampler_init_smooth(k);
+        auto * t1 = llama_sampler_init_temp(temp);
+        llama_sampler_apply(s1, &pa);
+        llama_sampler_apply(t1, &pa);
+        llama_sampler_apply(t1, &pb);
+        llama_sampler_apply(s1, &pb);
+        llama_sampler_free(s1);
+        llama_sampler_free(t1);
+        for (size_t i = 0; i < 6; ++i) {
+            GGML_ASSERT(std::fabs(a[i].logit - b[i].logit) < 1e-4f);
+        }
+    }
+}
+
 static void test_sampler_queue(const size_t n_vocab, const std::string & samplers_sequence, const int top_k, const float top_p, const float min_p
 ) {
     sampler_tester tester(n_vocab);
@@ -395,6 +481,8 @@ int main(void) {
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.428571f, 0.571429f}, 1.00f);
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 0.00f); // top_n_sigma == 0 now represents a no-op rather than greedy decoding as of PR#13345
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 3.00f);
+
+    test_smooth();
 
     test_sampler_queue(10000, "k", 10000, 1.0f, 1.0f);
     test_sampler_queue(10000, "k",     1, 1.0f, 1.0f);

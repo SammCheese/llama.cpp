@@ -3286,6 +3286,99 @@ struct llama_sampler * llama_sampler_init_top_n_sigma(float n) {
     );
 }
 
+// smooth sampling (kalomaze smooth-sampling-v1 sigmoid logit rescaling)
+
+struct llama_sampler_smooth {
+    const float smoothing_factor;
+};
+
+static const char * llama_sampler_smooth_name(const struct llama_sampler * /*smpl*/) {
+    return "smooth";
+}
+
+static void llama_sampler_smooth_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_smooth *) smpl->ctx;
+
+    const float k = ctx->smoothing_factor;
+    if (k <= 0.0f || !std::isfinite(k) || cur_p->size <= 1) {
+        return;
+    }
+
+    float min_logit =  INFINITY;
+    float max_logit = -INFINITY;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float l = cur_p->data[i].logit;
+        if (std::isfinite(l)) {
+            min_logit = std::min(min_logit, l);
+            max_logit = std::max(max_logit, l);
+        }
+    }
+
+    const float range = max_logit - min_logit;
+    if (!std::isfinite(range) || range <= 0.0f) {
+        return;
+    }
+
+    const float s_min  = 1.0f / (1.0f + std::exp( 0.5f * k));
+    const float s_max  = 1.0f / (1.0f + std::exp(-0.5f * k));
+    const float s_span = s_max - s_min;
+    if (!std::isfinite(s_span) || s_span <= 0.0f) {
+        return;
+    }
+
+    const float inv_range  = 1.0f / range;
+    const float scale_back = range / s_span;
+
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float l = cur_p->data[i].logit;
+        if (!std::isfinite(l)) {
+            continue;
+        }
+        const float u = (l - min_logit) * inv_range;
+        const float s = 1.0f / (1.0f + std::exp(-k * (u - 0.5f)));
+        cur_p->data[i].logit = (s - s_min) * scale_back + min_logit;
+    }
+}
+
+static struct llama_sampler * llama_sampler_smooth_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_smooth *) smpl->ctx;
+    return llama_sampler_init_smooth(ctx->smoothing_factor);
+}
+
+static void llama_sampler_smooth_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_smooth *) smpl->ctx;
+}
+
+static struct llama_sampler_i llama_sampler_smooth_i = {
+    /* .name              = */ llama_sampler_smooth_name,
+    /* .accept            = */ nullptr,
+    /* .apply             = */ llama_sampler_smooth_apply,
+    /* .reset             = */ nullptr,
+    /* .clone             = */ llama_sampler_smooth_clone,
+    /* .free              = */ llama_sampler_smooth_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ nullptr,
+};
+
+struct llama_sampler * llama_sampler_init_smooth(float smoothing_factor) {
+    const bool is_empty = (smoothing_factor <= 0.0f || !std::isfinite(smoothing_factor));
+
+    if (is_empty) {
+        return llama_sampler_init_empty("?smooth");
+    }
+
+    return llama_sampler_init(
+        /* .iface = */ &llama_sampler_smooth_i,
+        /* .ctx   = */ new llama_sampler_smooth {
+            /* .smoothing_factor = */ smoothing_factor,
+        }
+    );
+}
+
 // DRY
 
 struct llama_sampler_dry {

@@ -2055,6 +2055,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sampling());
     add_opt(common_arg(
+        {"--smoothing-factor"}, "N",
+        string_format("smooth sampling sigmoid steepness factor (default: %.2f, 0.0 = disabled, typical 2.5..7.5)", (double)params.sampling.smoothing_factor),
+        [](common_params & params, const std::string & value) {
+            params.sampling.smoothing_factor = std::stof(value);
+        }
+    ).set_sampling().set_env("LLAMA_ARG_SMOOTHING_FACTOR"));
+    add_opt(common_arg(
         {"--xtc-probability"}, "N",
         string_format("xtc probability (default: %.2f, 0.0 = disabled)", (double)params.sampling.xtc_probability),
         [](common_params & params, const std::string & value) {

@@ -138,6 +138,7 @@ enum common_sampler_type {
     COMMON_SAMPLER_TYPE_PENALTIES   = 10,
     COMMON_SAMPLER_TYPE_TOP_N_SIGMA = 11,
     COMMON_SAMPLER_TYPE_ADAPTIVE_P  = 12,
+    COMMON_SAMPLER_TYPE_SMOOTH      = 13,
 };
 
 // dimensionality reduction methods, used by cvector-generator
@@ -247,6 +248,7 @@ struct common_params_sampling {
     float   xtc_probability    = 0.00f;  // 0.0 = disabled
     float   xtc_threshold      = 0.10f;  // > 0.5 disables XTC
     float   adhd               = 0.00f;  // 0.0 = disabled, typical 0.3..1.0
+    float   smoothing_factor   = 0.00f;  // 0.0 = disabled, typical 2.5..7.5 (sigmoid logit rescaling)
     float   typ_p              = 1.00f;  // typical_p, 1.0 = disabled
     float   temp               = 0.80f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities
     float   dynatemp_range     = 0.00f;  // 0.0 = disabled
@@ -276,6 +278,7 @@ struct common_params_sampling {
     std::vector<enum common_sampler_type> samplers = {
         COMMON_SAMPLER_TYPE_PENALTIES,
         COMMON_SAMPLER_TYPE_DRY,
+        COMMON_SAMPLER_TYPE_SMOOTH,
         COMMON_SAMPLER_TYPE_TOP_N_SIGMA,
         COMMON_SAMPLER_TYPE_TOP_K,
         COMMON_SAMPLER_TYPE_TYPICAL_P,

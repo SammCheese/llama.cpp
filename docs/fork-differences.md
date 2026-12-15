@@ -2,7 +2,7 @@
 
 > **AI Disclaimer:** The fork-specific features, tooling, and documentation described in this document were largely written and iterated on with AI assistance. They are experimental extensions built for personal research and local inference workflows.
 
-This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds eighteen groups of extensions:
+This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds nineteen groups of extensions:
 
 1. **Compact K=V Global KV Cache for Gemma 4 & Gemma 4 Assistant**
 2. **Independent SWA KV Cache Types (`-ctks` / `-ctvs`) & Quantized KV Rotation Defaults**
@@ -22,6 +22,7 @@ This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds
 16. **MoE Cache Prefill VRAM Borrowing (`--moe-cache-borrow`) & Physical P-Core Pinning (`-cpc` / `--cpu-p-cores`)**
 17. **Dense Model Partial-Offload, Async H2D Streaming, `CPU_REPACK` GPU Unpack & Prefill VRAM Borrowing (`--dense-borrow`)**
 18. **Visual Grounding: PAI Attention Boost (`--vision-attn-bias`), SWA Image Pinning (`--vision-swa-pin`) & 1-Pass Batched VCD (`--vision-vcd-alpha`)**
+19. **Smooth Sampling (`--smoothing-factor`, Kalomaze `smooth-sampling-v1`)**
 
 ---
 
@@ -399,6 +400,24 @@ Engine-level anti-confabulation and visual grounding extensions that work automa
 
 ---
 
+## 19. Smooth Sampling (`--smoothing-factor`)
+
+Implements Kalomaze's `smooth-sampling-v1` sigmoid logit rescaling sampler as a zero-overhead opt-in `llama_sampler` in the standard sampler chain (`smooth` / short code `o`), allowing smoother probability redistribution without hard truncation cutoffs.
+
+- **How it works (`src/llama-sampler.cpp`):**
+  - Normalizes finite candidate logits into `[0, 1]` using the current `[min_logit, max_logit]` range (leaving `-INFINITY` masked tokens untouched).
+  - Applies `sigmoid(k * (u - 0.5))` with steepness `k = smoothing_factor`, then rescales the sigmoid output back onto `[min_logit, max_logit]`.
+  - Compresses gaps among top candidate logits (raising good-choice variety at lower temperatures) while squashing low-probability tail logits toward `min_logit`; commutes algebraically with temperature scaling and becomes a zero-overhead empty sampler when `smoothing_factor <= 0.0`.
+- **New CLI options, env vars & server JSON:**
+  - `--smoothing-factor <N>` (`LLAMA_ARG_SMOOTHING_FACTOR`, default `0.00` = disabled, typical `2.5..7.5`).
+  - Sampler chain name `smooth` (alias `smoothing`, short char `o`), placed after `dry` and before truncation samplers in the default chain so it operates on the full vocabulary range.
+  - `llama-server` exposes per-request `"smoothing_factor"` in completion/chat-completion JSON.
+- **New C API (`include/llama.h`):**
+  - `LLAMA_API struct llama_sampler * llama_sampler_init_smooth(float smoothing_factor);`
+- **Modified files:** `include/llama.h`, `src/llama-sampler.cpp`, `common/common.h`, `common/sampling.cpp`, `common/arg.cpp`, `tools/server/server-schema.cpp`, `tools/server/server-task.cpp`, `tests/test-sampling.cpp`.
+
+---
+
 ## Summary of New CLI Flags & C APIs
 
 | Area | New CLI Flags / Env Vars | New Public C API Symbols (`include/llama.h`) |
@@ -421,3 +440,4 @@ Engine-level anti-confabulation and visual grounding extensions that work automa
 | MoE Cache Prefill Borrow & P-Cores | `--moe-cache-borrow` (`LLAMA_ARG_MOE_CACHE_BORROW`), `-cpc` / `--cpu-p-cores` (`LLAMA_ARG_CPU_P_CORES`) | `llama_context_params::moe_cache_borrow` |
 | Dense Offload, Streaming & Borrow | `--dense-borrow` (`LLAMA_ARG_DENSE_BORROW`), `GGML_OP_OFFLOAD_MIN_BATCH` (default `16`, `24` for `CPU_REPACK`) | `llama_context_params::dense_borrow`, `ggml_backend_tensor_copy_weight_async` (`ggml-backend.h`) |
 | Visual Grounding (PAI & Batched VCD) | `--vision-attn-bias`, `--vision-swa-pin`, `--vision-vcd-alpha`, `--vision-vcd-beta` (`LLAMA_ARG_VISION_*`) | `llama_context_params::{vision_attn_bias, vision_swa_pin, vision_vcd_alpha, vision_vcd_beta}` |
+| Smooth Sampling (`smooth-sampling-v1`) | `--smoothing-factor` (`LLAMA_ARG_SMOOTHING_FACTOR`), sampler `smooth` (`o`), server JSON `"smoothing_factor"` | `llama_sampler_init_smooth` |

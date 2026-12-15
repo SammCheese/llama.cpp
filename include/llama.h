@@ -1738,6 +1738,9 @@ extern "C" {
     //
     LLAMA_API struct llama_sampler * llama_sampler_init_infill(const struct llama_vocab * vocab);
 
+    // Smooth sampling (sigmoid logit rescaling): compresses low-probability tail and flattens top choices (<= 0.0 = disabled)
+    LLAMA_API struct llama_sampler * llama_sampler_init_smooth(float smoothing_factor);
+
     // ADHD sampler: boredom-driven focus wave, mild novelty preference, and clause-boundary tangent nudges
     LLAMA_API struct llama_sampler * llama_sampler_init_adhd(
         const struct llama_vocab * vocab,

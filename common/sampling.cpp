@@ -178,11 +178,11 @@ std::string common_params_sampling::print() const {
     snprintf(result, sizeof(result),
             "\trepeat_last_n = %d, repeat_penalty = %.3f, frequency_penalty = %.3f, presence_penalty = %.3f\n"
             "\tdry_multiplier = %.3f, dry_base = %.3f, dry_allowed_length = %d, dry_penalty_last_n = %d\n"
-            "\ttop_k = %d, top_p = %.3f, min_p = %.3f, xtc_probability = %.3f, xtc_threshold = %.3f, typical_p = %.3f, top_n_sigma = %.3f, temp = %.3f, adhd = %.3f\n"
+            "\ttop_k = %d, top_p = %.3f, min_p = %.3f, xtc_probability = %.3f, xtc_threshold = %.3f, typical_p = %.3f, top_n_sigma = %.3f, smoothing_factor = %.3f, temp = %.3f, adhd = %.3f\n"
             "\tmirostat = %d, mirostat_lr = %.3f, mirostat_ent = %.3f, adaptive_target = %.3f, adaptive_decay = %.3f",
             penalty_last_n, penalty_repeat, penalty_freq, penalty_present,
             dry_multiplier, dry_base, dry_allowed_length, dry_penalty_last_n,
-            top_k, top_p, min_p, xtc_probability, xtc_threshold, typ_p, top_n_sigma, temp, adhd,
+            top_k, top_p, min_p, xtc_probability, xtc_threshold, typ_p, top_n_sigma, smoothing_factor, temp, adhd,
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay);
 
     return std::string(result);
@@ -377,6 +377,9 @@ struct common_sampler * common_sampler_init(
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
                     samplers.push_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
+                    break;
+                case COMMON_SAMPLER_TYPE_SMOOTH:
+                    samplers.push_back(llama_sampler_init_smooth(params.smoothing_factor));
                     break;
                 case COMMON_SAMPLER_TYPE_MIN_P:
                     samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
@@ -955,6 +958,7 @@ char common_sampler_type_to_chr(enum common_sampler_type cnstr) {
         case COMMON_SAMPLER_TYPE_INFILL:      return 'i';
         case COMMON_SAMPLER_TYPE_PENALTIES:   return 'e';
         case COMMON_SAMPLER_TYPE_ADAPTIVE_P:  return 'a';
+        case COMMON_SAMPLER_TYPE_SMOOTH:      return 'o';
         default : return '?';
     }
 }
@@ -972,6 +976,7 @@ std::string common_sampler_type_to_str(enum common_sampler_type cnstr) {
         case COMMON_SAMPLER_TYPE_INFILL:      return "infill";
         case COMMON_SAMPLER_TYPE_PENALTIES:   return "penalties";
         case COMMON_SAMPLER_TYPE_ADAPTIVE_P:  return "adaptive_p";
+        case COMMON_SAMPLER_TYPE_SMOOTH:      return "smooth";
         default : return "";
     }
 }
@@ -991,7 +996,8 @@ std::vector<common_sampler_type> common_sampler_types_from_names(const std::vect
             { "xtc",         COMMON_SAMPLER_TYPE_XTC         },
             { "infill",      COMMON_SAMPLER_TYPE_INFILL      },
             { "penalties",   COMMON_SAMPLER_TYPE_PENALTIES   },
-            { "adaptive_p",  COMMON_SAMPLER_TYPE_ADAPTIVE_P  }
+            { "adaptive_p",  COMMON_SAMPLER_TYPE_ADAPTIVE_P  },
+            { "smooth",      COMMON_SAMPLER_TYPE_SMOOTH      }
         };
         std::unordered_map<std::string, common_sampler_type> alias_name_map;
         for (const auto & entry : canonical_name_map) {
@@ -1013,9 +1019,10 @@ std::vector<common_sampler_type> common_sampler_types_from_names(const std::vect
             }
         }
         // misc. aliases
-        alias_name_map.insert({"nucleus", COMMON_SAMPLER_TYPE_TOP_P});
-        alias_name_map.insert({"temp",    COMMON_SAMPLER_TYPE_TEMPERATURE});
-        alias_name_map.insert({"typ",     COMMON_SAMPLER_TYPE_TYPICAL_P});
+        alias_name_map.insert({"nucleus",   COMMON_SAMPLER_TYPE_TOP_P});
+        alias_name_map.insert({"temp",      COMMON_SAMPLER_TYPE_TEMPERATURE});
+        alias_name_map.insert({"typ",       COMMON_SAMPLER_TYPE_TYPICAL_P});
+        alias_name_map.insert({"smoothing", COMMON_SAMPLER_TYPE_SMOOTH});
         // include aliases + canonical names in the complete mapping
         alias_name_map.merge(canonical_name_map);
         return alias_name_map;
@@ -1051,6 +1058,7 @@ std::vector<common_sampler_type> common_sampler_types_from_chars(const std::stri
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_INFILL),      COMMON_SAMPLER_TYPE_INFILL },
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_PENALTIES),   COMMON_SAMPLER_TYPE_PENALTIES },
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_ADAPTIVE_P),  COMMON_SAMPLER_TYPE_ADAPTIVE_P },
+        { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_SMOOTH),      COMMON_SAMPLER_TYPE_SMOOTH },
     };
 
     std::vector<common_sampler_type> samplers;

@@ -438,6 +438,7 @@ extern "C" {
         float    vision_attn_bias;       // PAI: additive attention logit bias on multimodal KV cells during decode (0.0 = off, typical 0.5..2.0)
         float    vision_vcd_alpha;       // VCD: visual contrastive decoding strength against image-masked logits (0.0 = off, typical 0.5..1.0)
         float    vision_vcd_beta;        // VCD: adaptive plausibility cutoff relative to max grounded prob (default: 0.1)
+        float    ffn_sparse_energy;      // dynamic sparse CPU FFN energy target in (0, 1] for gated dense FFNs (0.0 = off, typical 0.95..0.99)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

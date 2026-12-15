@@ -2198,30 +2198,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             hparams.n_embd_head_k_eq_v_rot = 0;
         }
 
-        auto check_scalar_norm = [](ggml_tensor * t, bool & is_scalar, float & scalar_val) {
-            if (t && t->type == GGML_TYPE_F32 && t->data) {
-                const int64_t n = ggml_nelements(t);
-                std::vector<float> vals(n);
-                ggml_backend_tensor_get(t, vals.data(), 0, n * sizeof(float));
-                float mn = vals[0];
-                float mx = vals[0];
-                for (int64_t j = 1; j < n; ++j) {
-                    mn = std::min(mn, vals[j]);
-                    mx = std::max(mx, vals[j]);
-                }
-                if (std::isfinite(mn) && std::isfinite(mx) && (mx - mn) <= 1e-7f) {
-                    is_scalar  = true;
-                    scalar_val = vals[0];
-                }
-            }
-        };
-
-        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
-            auto & layer = layers[il];
-            check_scalar_norm(layer.attn_q_norm, layer.attn_q_norm_is_scalar, layer.attn_q_norm_scalar);
-            check_scalar_norm(layer.attn_k_norm, layer.attn_k_norm_is_scalar, layer.attn_k_norm_scalar);
-        }
-
         if (hparams.n_embd_head_k_eq_v_rot > 0) {
             if (hparams.compact_kv_prepermuted) {
                 LLAMA_LOG_INFO("%s: verified pre-permuted compact K=V cache (rot=%u / head=%u)\n",

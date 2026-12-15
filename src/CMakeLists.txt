@@ -39,6 +39,7 @@ set(LLAMA_CORE_SOURCES
     llama-model.cpp
     llama-quant.cpp
     llama-sampler.cpp
+    llama-sparse-ffn.cpp
     llama-vocab.cpp
     unicode-data.cpp
     unicode.cpp
@@ -50,6 +51,8 @@ add_library(llama
             unicode.h
             ${LLAMA_MODELS_SOURCES}
             )
+
+set_source_files_properties(llama-sparse-ffn.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 set_target_properties(llama PROPERTIES
     VERSION ${LLAMA_VERSION_BASE}
@@ -73,7 +76,9 @@ find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
 if (BUILD_SHARED_LIBS)
-    set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    set_source_files_properties(llama-sparse-ffn.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
     target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
 endif()

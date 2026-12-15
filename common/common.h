@@ -664,6 +664,7 @@ struct common_params {
     bool     vision_swa_pin         = false; // keep multimodal KV cells visible in SWA layers beyond sliding_window
     float    vision_vcd_alpha       = 0.0f;  // VCD: visual contrastive decoding strength against image-masked logits (0.0 = off)
     float    vision_vcd_beta        = 0.1f;  // VCD: adaptive plausibility cutoff relative to max grounded probability
+    float    ffn_sparse_energy      = 0.0f;  // dynamic sparse CPU FFN energy target in (0, 1] for gated dense FFNs (0.0 = off)
 
     int32_t  mtp_beam_width         = 1;     // entropy-gated MTP lookahead beam width (1 = disabled, 2..4 = active)
     int32_t  mtp_beam_depth         = 2;     // MTP lookahead continuation tokens per candidate branch (1..4)

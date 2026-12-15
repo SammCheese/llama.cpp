@@ -147,17 +147,11 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
 
         const int il_other    = (int) model_other->hparams.n_layer() - (hparams.is_swa(il) ? 2 : 1);
         const int il_other_kv = (int) model_other->hparams.kv_source(il_other);
-        const bool q_scalar   = model.layers[il].attn_q_norm_is_scalar;
-        const bool k_scalar   = model_other->layers[il_other_kv].attn_k_norm_is_scalar;
-        const float kq_scale  = hparams.f_attention_scale
-            * (q_scalar ? model.layers[il].attn_q_norm_scalar : 1.0f)
-            * (k_scalar ? model_other->layers[il_other_kv].attn_k_norm_scalar : 1.0f);
+        const float kq_scale  = hparams.f_attention_scale;
 
         ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur_norm);
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
-        Qcur = q_scalar
-            ? ggml_rms_norm(ctx0, Qcur, hparams.f_norm_rms_eps)
-            : build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+        Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
         cb(Qcur, "Qcur_normed", il);
 
         Qcur = build_rope(Qcur, inp_pos, il);
@@ -172,7 +166,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
             };
 
             if (hparams.compact_kv_prepermuted) {
-                if (!k_scalar && model_other->layers[il_other_kv].attn_k_norm) {
+                if (model_other->layers[il_other_kv].attn_k_norm) {
                     ggml_tensor * w = model_other->layers[il_other_kv].attn_k_norm;
                     ggml_tensor * q_rot   = slice0(Qcur, 0, n_rot);
                     ggml_tensor * q_unrot = slice0(Qcur, n_rot, n_embd_head - n_rot);
@@ -192,7 +186,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
                 ggml_tensor * q_c = slice0(Qcur, half_head,            half_rot);
                 ggml_tensor * q_d = slice0(Qcur, half_head + half_rot, half_unrot);
 
-                if (!k_scalar && model_other->layers[il_other_kv].attn_k_norm) {
+                if (model_other->layers[il_other_kv].attn_k_norm) {
                     ggml_tensor * w = model_other->layers[il_other_kv].attn_k_norm;
                     q_b = ggml_mul(ctx0, ggml_cont(ctx0, q_b), ggml_view_1d(ctx0, w, half_unrot, (size_t) half_rot * ggml_element_size(w)));
                     q_d = ggml_mul(ctx0, ggml_cont(ctx0, q_d), ggml_view_1d(ctx0, w, half_unrot, (size_t) (half_head + half_rot) * ggml_element_size(w)));

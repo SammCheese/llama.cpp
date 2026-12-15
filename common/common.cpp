@@ -2009,6 +2009,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.vision_swa_pin         = params.vision_swa_pin;
     cparams.vision_vcd_alpha       = params.vision_vcd_alpha;
     cparams.vision_vcd_beta        = params.vision_vcd_beta;
+    cparams.ffn_sparse_energy      = params.ffn_sparse_energy;
 
     return cparams;
 }

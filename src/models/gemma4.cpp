@@ -501,22 +501,16 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         } else {
             Qcur = build_lora_mm(model.layers[il].wq, cur);
         }
-        const int  il_kv      = (int) hparams.kv_source(il);
-        const bool is_compact = !hparams.is_swa(il) && attn_cur->mctx->get_base()->is_compact_k_eq_v();
-        const bool q_scalar   = model.layers[il].attn_q_norm_is_scalar;
-        const bool k_scalar   = model.layers[il_kv].attn_k_norm_is_scalar;
-        const float kq_scale  = hparams.f_attention_scale
-            * (q_scalar ? model.layers[il].attn_q_norm_scalar : 1.0f)
-            * (k_scalar ? model.layers[il_kv].attn_k_norm_scalar : 1.0f);
+        const int   il_kv      = (int) hparams.kv_source(il);
+        const bool  is_compact = !hparams.is_swa(il) && attn_cur->mctx->get_base()->is_compact_k_eq_v();
+        const float kq_scale   = hparams.f_attention_scale;
 
         {
             cb(Qcur, "Qcur", il);
 
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows_cur);
 
-            Qcur = q_scalar
-                ? ggml_rms_norm(ctx0, Qcur, hparams.f_norm_rms_eps)
-                : build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
 
             Qcur = build_rope(Qcur, inp_pos_cur, il);
@@ -533,7 +527,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
             if (hparams.compact_kv_prepermuted) {
                 // wq/wk/wo are pre-permuted: Q is already [Q_rot(128) | Q_unrot(384)] and wo expects [O_unrot(384) | O_rot(128)]
-                if (!k_scalar && model.layers[il_kv].attn_k_norm) {
+                if (model.layers[il_kv].attn_k_norm) {
                     ggml_tensor * w = model.layers[il_kv].attn_k_norm;
                     ggml_tensor * q_rot   = slice0(Qcur, 0, n_rot);
                     ggml_tensor * q_unrot = slice0(Qcur, n_rot, n_embd_head - n_rot);
@@ -550,7 +544,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                     ggml_tensor * Vcur = ggml_rms_norm(ctx0, Kcur, hparams.f_norm_rms_eps);
                     cb(Vcur, "Vcur_normed", il);
 
-                    ggml_tensor * K_for_rope = k_scalar ? Vcur : ggml_mul(ctx0, Vcur, model.layers[il].attn_k_norm);
+                    ggml_tensor * K_for_rope = model.layers[il].attn_k_norm ? ggml_mul(ctx0, Vcur, model.layers[il].attn_k_norm) : Vcur;
                     ggml_tensor * K_pos = build_rope(K_for_rope, inp_pos_kv, il);
                     cb(K_pos, "Kcur_pos", il);
 
@@ -571,7 +565,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                 ggml_tensor * q_c = slice0(Qcur, half_head,            half_rot);
                 ggml_tensor * q_d = slice0(Qcur, half_head + half_rot, half_unrot);
 
-                if (!k_scalar && model.layers[il_kv].attn_k_norm) {
+                if (model.layers[il_kv].attn_k_norm) {
                     ggml_tensor * w = model.layers[il_kv].attn_k_norm;
                     q_b = ggml_mul(ctx0, ggml_cont(ctx0, q_b), ggml_view_1d(ctx0, w, half_unrot, (size_t) half_rot * ggml_element_size(w)));
                     q_d = ggml_mul(ctx0, ggml_cont(ctx0, q_d), ggml_view_1d(ctx0, w, half_unrot, (size_t) (half_head + half_rot) * ggml_element_size(w)));
@@ -590,7 +584,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                     ggml_tensor * Vcur = ggml_rms_norm(ctx0, Kcur, hparams.f_norm_rms_eps);
                     cb(Vcur, "Vcur_normed", il);
 
-                    ggml_tensor * K_for_rope = k_scalar ? Vcur : ggml_mul(ctx0, Vcur, model.layers[il].attn_k_norm);
+                    ggml_tensor * K_for_rope = model.layers[il].attn_k_norm ? ggml_mul(ctx0, Vcur, model.layers[il].attn_k_norm) : Vcur;
                     ggml_tensor * K_pos = build_rope(K_for_rope, inp_pos_kv, il);
                     cb(K_pos, "Kcur_pos", il);
 
@@ -644,9 +638,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-            Kcur = k_scalar
-                ? ggml_rms_norm(ctx0, Kcur, hparams.f_norm_rms_eps)
-                : build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
 
             cb(Kcur, "Kcur_normed", il);
@@ -708,10 +700,10 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             // custom MoE logits calculation (router operates on attn_out, not cur)
             ggml_tensor * logits;
             if (model.layers[il].ffn_gate_inp_s) {
-                // keep rms_norm + mul adjacent for CUDA fusion and apply 1/sqrt(n_embd) on the smaller logits tensor
-                ggml_tensor * tmp = build_norm(attn_out, model.layers[il].ffn_gate_inp_s, nullptr, LLM_NORM_RMS, il);
+                ggml_tensor * tmp = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+                tmp = ggml_scale(ctx0, tmp, 1.0f / sqrtf((float) n_embd));
+                tmp = ggml_mul(ctx0, tmp, model.layers[il].ffn_gate_inp_s);
                 logits = build_lora_mm(model.layers[il].ffn_gate_inp, tmp);
-                logits = ggml_scale(ctx0, logits, 1.0f / sqrtf((float) n_embd));
             } else {
                 // ffn_gate_inp.weight already has ffn_gate_inp.scale / sqrt(n_embd) folded in
                 ggml_tensor * tmp = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);

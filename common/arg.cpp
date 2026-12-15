@@ -3340,6 +3340,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_VISION_VCD_BETA"));
     add_opt(common_arg(
+        {"--ffn-sparse-energy"}, "N",
+        string_format("dynamic sparse CPU FFN energy target in (0, 1] for gated dense FFNs, 0.0 = off, typical 0.95..0.99 (default: %.2f)", params.ffn_sparse_energy),
+        [](common_params & params, const std::string & value) {
+            params.ffn_sparse_energy = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_FFN_SPARSE_ENERGY"));
+    add_opt(common_arg(
         {"--mtp-beam-width"}, "N",
         string_format("entropy-gated MTP lookahead beam width, 1 = disabled, 2..4 = active (default: %d)", params.mtp_beam_width),
         [](common_params & params, int value) {

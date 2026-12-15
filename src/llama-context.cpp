@@ -373,6 +373,7 @@ llama_context::llama_context(
     cparams.vision_swa_pin         = params.vision_swa_pin;
     cparams.vision_vcd_alpha       = is_aux_ctx ? 0.0f : std::clamp(params.vision_vcd_alpha, 0.0f, 3.0f);
     cparams.vision_vcd_beta        = std::clamp(params.vision_vcd_beta, 1e-4f, 1.0f);
+    cparams.ffn_sparse_energy      = is_aux_ctx ? 0.0f : std::clamp(params.ffn_sparse_energy, 0.0f, 1.0f);
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     if (cparams.vision_vcd_alpha > 0.0f) {
@@ -1033,7 +1034,9 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    if (model.hparams.n_expert > 0) {
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
@@ -1065,6 +1068,13 @@ void llama_context::sched_reserve() {
         }
         sched.reset();
         dense_cache->borrow_restore();
+    }
+
+    if (cparams.ffn_sparse_energy > 0.0f && !cparams.training && !model.no_alloc() && !sparse_ffn) {
+        sparse_ffn = std::make_unique<llama_sparse_ffn_cache>(model, cparams.ffn_sparse_energy, cparams.n_threads);
+        if (sparse_ffn->empty()) {
+            sparse_ffn.reset();
+        }
     }
 
     const int64_t t_start_us = ggml_time_us();
@@ -4025,6 +4035,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.dense_cache =*/ dense_cache.get(),
+        /*.sparse_ffn  =*/ sparse_ffn.get(),
         /*.parallel_branch_cvecs =*/ &parallel_branch_cvecs,
         /*.moe_router_sim =*/ moe_router_sim.empty() ? nullptr : &moe_router_sim,
         /*.moe_cumsum_mat =*/ moe_cumsum_mat,
@@ -5436,6 +5447,7 @@ llama_context_params llama_context_default_params() {
         /*.vision_attn_bias            =*/ 0.0f,
         /*.vision_vcd_alpha            =*/ 0.0f,
         /*.vision_vcd_beta             =*/ 0.1f,
+        /*.ffn_sparse_energy           =*/ 0.0f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

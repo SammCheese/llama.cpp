@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-sparse-ffn.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -367,6 +368,7 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
     llama_dense_cache_ptr dense_cache;
+    llama_sparse_ffn_cache_ptr sparse_ffn;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

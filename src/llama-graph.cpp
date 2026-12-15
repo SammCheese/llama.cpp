@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-sparse-ffn.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1861,6 +1862,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     dense_cache      (params.dense_cache),
+    sparse_ffn       (params.sparse_ffn),
     parallel_branch_cvecs (params.parallel_branch_cvecs),
     moe_router_sim   (params.moe_router_sim),
     moe_cumsum_mat   (params.moe_cumsum_mat),
@@ -2269,6 +2271,23 @@ ggml_tensor * llm_graph_context::build_ffn(
    llm_ffn_gate_type   type_gate,
                  int   il) const {
     const llm_arch arch = model.arch;
+
+    if (cparams.ffn_sparse_energy > 0.0f && sparse_ffn && il >= 0 &&
+            up && gate && down && !up_b && !gate_b && !down_b && !act_scales &&
+            type_gate == LLM_FFN_PAR &&
+            (type_op == LLM_FFN_GELU || type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU_ERF) &&
+            cur->ne[1] <= sparse_ffn->max_batch() &&
+            (!dense_cache || dense_cache->is_borrowed() || (dense_cache->get(up) == up && dense_cache->get(down) == down)) &&
+            loras->empty() &&
+            sparse_ffn->has_layer(il)) {
+        const int32_t act_id = type_op == LLM_FFN_GELU ? 0 : (type_op == LLM_FFN_SILU ? 1 : 2);
+        auto * lc = sparse_ffn->get_layer(il, act_id);
+        ggml_tensor * gate_out = build_lora_mm(gate, cur);
+        cb(gate_out, "ffn_gate", il);
+        cur = ggml_map_custom3(ctx0, cur, gate_out, up, llama_sparse_ffn_cache::compute_op, GGML_N_TASKS_MAX, lc);
+        cb(cur, "ffn_sparse_out", il);
+        return cur;
+    }
 
     ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
     cb(tmp, "ffn_up", il);

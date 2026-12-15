@@ -1231,10 +1231,24 @@ size_t gguf_get_tensor_size(const struct gguf_context * ctx, int64_t tensor_id) 
     return ggml_nbytes(&ctx->info[tensor_id].t);
 }
 
+static void gguf_recompute_offsets(struct gguf_context * ctx) {
+    if (ctx->info.empty()) {
+        return;
+    }
+    ctx->info[0].offset = 0;
+    for (size_t i = 1; i < ctx->info.size(); ++i) {
+        ctx->info[i].offset = ctx->info[i - 1].offset + GGML_PAD(ggml_nbytes(&ctx->info[i - 1].t), ctx->alignment);
+    }
+}
+
 int64_t gguf_remove_key(struct gguf_context * ctx, const char * key) {
     const int64_t key_id = gguf_find_key(ctx, key);
     if (key_id >= 0) {
         ctx->kv.erase(ctx->kv.begin() + key_id);
+        if (std::strcmp(key, GGUF_KEY_GENERAL_ALIGNMENT) == 0) {
+            ctx->alignment = GGUF_DEFAULT_ALIGNMENT;
+            gguf_recompute_offsets(ctx);
+        }
     }
     return key_id;
 }
@@ -1279,6 +1293,10 @@ void gguf_set_val_u32(struct gguf_context * ctx, const char * key, uint32_t val)
     gguf_check_reserved_keys(key, val);
     gguf_remove_key(ctx, key);
     ctx->kv.emplace_back(key, val);
+    if (std::strcmp(key, GGUF_KEY_GENERAL_ALIGNMENT) == 0) {
+        ctx->alignment = val;
+        gguf_recompute_offsets(ctx);
+    }
 }
 
 void gguf_set_val_i32(struct gguf_context * ctx, const char * key, int32_t val) {

@@ -52,9 +52,13 @@ enum tensor_category {
 // max amount of tensor data kept in memory while quantizing a single tensor
 static const size_t LLAMA_QUANT_MAX_BUF_SIZE = 8ull*1024*1024*1024;
 
-static void zeros(std::ofstream & file, const size_t n) {
-    constexpr char zero = 0;
-    for (size_t i = 0; i < n; ++i) { file.write(& zero, 1); }
+static void zeros(std::ofstream & file, size_t n) {
+    static constexpr char buf[4096] = { 0 };
+    while (n > 0) {
+        const size_t chunk = std::min(n, sizeof(buf));
+        file.write(buf, chunk);
+        n -= chunk;
+    }
 }
 
 static std::string remap_layer(const std::string & orig_name, const std::vector<int> & prune, std::map<int, std::string> & mapped, int & next_id) {
@@ -3307,7 +3311,6 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     }
     LLAMA_LOG_INFO("\n");
 
-    const size_t align = GGUF_DEFAULT_ALIGNMENT;
     gguf_context_ptr ctx_out { gguf_init_empty() };
 
     std::vector<int> prune_list = {};
@@ -3340,6 +3343,28 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 LLAMA_LOG_WARN("%s: unknown KV override type for key %s\n", __func__, kvo->key);
             }
         }
+    }
+
+    if (params->tensor_alignment != 0) {
+        if (params->tensor_alignment < GGUF_DEFAULT_ALIGNMENT ||
+            (params->tensor_alignment & (params->tensor_alignment - 1)) != 0) {
+            throw std::runtime_error(format("invalid tensor alignment %u: must be a power of 2 >= %u",
+                params->tensor_alignment, (uint32_t) GGUF_DEFAULT_ALIGNMENT));
+        }
+        if (params->tensor_alignment == GGUF_DEFAULT_ALIGNMENT) {
+            gguf_remove_key(ctx_out.get(), GGUF_KEY_GENERAL_ALIGNMENT);
+        } else {
+            gguf_set_val_u32(ctx_out.get(), GGUF_KEY_GENERAL_ALIGNMENT, params->tensor_alignment);
+        }
+    }
+
+    const size_t align = gguf_get_alignment(ctx_out.get());
+    if (align < GGUF_DEFAULT_ALIGNMENT || (align & (align - 1)) != 0) {
+        throw std::runtime_error(format("invalid general.alignment %zu: must be a power of 2 >= %u",
+            align, (uint32_t) GGUF_DEFAULT_ALIGNMENT));
+    }
+    if (align != GGUF_DEFAULT_ALIGNMENT) {
+        LLAMA_LOG_INFO("%s: tensor alignment = %zu bytes\n", __func__, align);
     }
 
     // first layer without its own kv cache
@@ -3393,11 +3418,27 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     int idx = 0;
     uint16_t n_split = 1;
+    uint16_t split_shift = 0;
 
     // Assume split index is continuous
     if (params->keep_split) {
-        for (const auto * it : tensors) { n_split = std::max((uint16_t)(it->idx + 1), n_split); }
+        bool split0_has_tensors = false;
+        for (const auto * it : tensors) {
+            n_split = std::max((uint16_t)(it->idx + 1), n_split);
+            if (it->idx == 0) { split0_has_tensors = true; }
+        }
+        if (params->no_tensor_first_split && split0_has_tensors) {
+            split_shift = 1;
+            n_split += 1;
+        }
+    } else if (params->no_tensor_first_split) {
+        split_shift = 1;
+        n_split = 2;
     }
+
+    auto target_split = [&](const llama_model_loader::llama_tensor_weight * w) -> uint16_t {
+        return (uint16_t)((params->keep_split ? w->idx : 0) + split_shift);
+    };
 
     std::vector<gguf_context_ptr> ctx_outs(n_split);
     ctx_outs[0] = std::move(ctx_out);
@@ -3410,8 +3451,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         const auto * it = tensors[i];
         const struct ggml_tensor * tensor = it->tensor;
 
-        uint16_t i_split = params->keep_split ? it->idx : 0;
-        if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
+        const uint16_t i_split = target_split(it);
+        if (!ctx_outs[i_split]) {
+            ctx_outs[i_split].reset(gguf_init_empty());
+            if (align != GGUF_DEFAULT_ALIGNMENT) {
+                gguf_set_val_u32(ctx_outs[i_split].get(), GGUF_KEY_GENERAL_ALIGNMENT, (uint32_t) align);
+            }
+        }
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
@@ -3466,6 +3512,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     // Set split info if needed
     if (n_split > 1) {
         for (size_t i = 0; i < ctx_outs.size(); ++i) {
+            if (!ctx_outs[i]) {
+                ctx_outs[i].reset(gguf_init_empty());
+                if (align != GGUF_DEFAULT_ALIGNMENT) {
+                    gguf_set_val_u32(ctx_outs[i].get(), GGUF_KEY_GENERAL_ALIGNMENT, (uint32_t) align);
+                }
+            }
             gguf_set_val_u16(ctx_outs[i].get(), ml.llm_kv(LLM_KV_SPLIT_NO).c_str(), i);
             gguf_set_val_u16(ctx_outs[i].get(), ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str(), n_split);
             gguf_set_val_i32(ctx_outs[i].get(), ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str(), (int32_t)tensors.size());
@@ -3586,7 +3638,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         cur_split = index;
         GGML_ASSERT(ctx_outs[cur_split] && "Find uninitialized gguf_context");
         std::string fname = fname_out;
-        if (params->keep_split) {
+        if (params->keep_split || n_split > 1) {
             std::vector<char> split_path(fname_out.size() + sizeof("-00000-of-00000.gguf"), 0);
             llama_split_path(split_path.data(), split_path.size(), fname_out.c_str(), cur_split, n_split);
             fname = std::string(split_path.data());
@@ -3609,9 +3661,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         const auto & tm = metadata[i];
         ggml_tensor * tensor = weight.tensor;
 
-        if (!params->dry_run && (weight.idx != cur_split && params->keep_split)) {
+        const uint16_t out_split = target_split(&weight);
+        if (!params->dry_run && out_split != cur_split) {
             close_ofstream();
-            new_ofstream(weight.idx);
+            new_ofstream(out_split);
         }
 
         const size_t tensor_size = ggml_nbytes(tensor);
@@ -3802,7 +3855,9 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.state_file                  =*/ nullptr,
         /*.target_exclude              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
-        /*.abort_callback_data         =*/ nullptr
+        /*.abort_callback_data         =*/ nullptr,
+        /*.tensor_alignment            =*/ 0,
+        /*.no_tensor_first_split       =*/ false
     };
 
     return result;

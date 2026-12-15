@@ -194,9 +194,11 @@ static bool split_params_parse(int argc, const char ** argv, split_params & para
 }
 
 static void zeros(std::ofstream & file, size_t n) {
-    char zero = 0;
-    for (size_t i = 0; i < n; ++i) {
-        file.write(&zero, 1);
+    static constexpr char buf[4096] = { 0 };
+    while (n > 0) {
+        const size_t chunk = n < sizeof(buf) ? n : sizeof(buf);
+        file.write(buf, chunk);
+        n -= chunk;
     }
 }
 
@@ -206,6 +208,7 @@ struct split_strategy {
     struct gguf_context * ctx_gguf;
     struct ggml_context * ctx_meta = NULL;
     const int n_tensors;
+    const size_t align;
 
     // one ctx_out per one output file
     std::vector<struct gguf_context *> ctx_outs;
@@ -221,7 +224,8 @@ struct split_strategy {
         f_input(f_input),
         ctx_gguf(ctx_gguf),
         ctx_meta(ctx_meta),
-        n_tensors(gguf_get_n_tensors(ctx_gguf)) {
+        n_tensors(gguf_get_n_tensors(ctx_gguf)),
+        align(gguf_get_alignment(ctx_gguf)) {
 
         // because we need to know list of tensors for each file in advance, we will build all the ctx_out for all output splits
         int i_split = -1;
@@ -239,6 +243,8 @@ struct split_strategy {
             // Save all metadata in first split only
             if (i_split == 0) {
                 gguf_set_kv(ctx_out, ctx_gguf);
+            } else if (align != GGUF_DEFAULT_ALIGNMENT) {
+                gguf_set_val_u32(ctx_out, GGUF_KEY_GENERAL_ALIGNMENT, (uint32_t) align);
             }
             gguf_set_val_u16(ctx_out, LLM_KV_SPLIT_NO, i_split);
             gguf_set_val_u16(ctx_out, LLM_KV_SPLIT_COUNT, 0); // placeholder
@@ -258,7 +264,7 @@ struct split_strategy {
         for (int i = 0; i < n_tensors; ++i) {
             struct ggml_tensor * t = ggml_get_tensor(ctx_meta, gguf_get_tensor_name(ctx_gguf, i));
             // calculate the "imaginary" size = the current size + next tensor size
-            size_t n_bytes = GGML_PAD(ggml_nbytes(t), GGUF_DEFAULT_ALIGNMENT);
+            size_t n_bytes = GGML_PAD(ggml_nbytes(t), align);
             size_t next_tensors_size = curr_tensors_size + n_bytes;
             if (should_split(i, next_tensors_size)) {
                 new_ctx_out(false);
@@ -345,7 +351,7 @@ struct split_strategy {
 
                 // copy tensor from input to output file
                 copy_file_to_file(f_input, fout, offset, n_bytes);
-                zeros(fout, GGML_PAD(n_bytes, GGUF_DEFAULT_ALIGNMENT) - n_bytes);
+                zeros(fout, GGML_PAD(n_bytes, align) - n_bytes);
             }
 
             printf("done\n");
@@ -537,6 +543,7 @@ static void gguf_merge(const split_params & split_params) {
     }
 
     // Write tensors data
+    const size_t align = gguf_get_alignment(ctx_out);
     bool merge_error = false;
     for (int i_split = 0; i_split < n_split; i_split++) {
         llama_split_path(split_path, sizeof(split_path), split_prefix, i_split, n_split);
@@ -579,7 +586,7 @@ static void gguf_merge(const split_params & split_params) {
             if (!split_params.dry_run) {
                 // write tensor data + padding
                 fout.write((const char *)read_data.data(), n_bytes);
-                zeros(fout, GGML_PAD(n_bytes, GGUF_DEFAULT_ALIGNMENT) - n_bytes);
+                zeros(fout, GGML_PAD(n_bytes, align) - n_bytes);
             }
         }
 

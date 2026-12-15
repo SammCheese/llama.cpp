@@ -511,6 +511,8 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        uint32_t tensor_alignment;                                  // tensor alignment in bytes (0 = default/inherit, else power of 2 >= 32)
+        bool no_tensor_first_split;                                 // store metadata only in the first split file and tensors in following splits
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

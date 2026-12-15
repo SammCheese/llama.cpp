@@ -2,7 +2,7 @@
 
 > **AI Disclaimer:** The fork-specific features, tooling, and documentation described in this document were largely written and iterated on with AI assistance. They are experimental extensions built for personal research and local inference workflows.
 
-This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds nineteen groups of extensions:
+This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds twenty groups of extensions:
 
 1. **Compact K=V Global KV Cache for Gemma 4 & Gemma 4 Assistant**
 2. **Independent SWA KV Cache Types (`-ctks` / `-ctvs`) & Quantized KV Rotation Defaults**
@@ -23,6 +23,7 @@ This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds
 17. **Dense Model Partial-Offload, Async H2D Streaming, `CPU_REPACK` GPU Unpack & Prefill VRAM Borrowing (`--dense-borrow`)**
 18. **Visual Grounding: PAI Attention Boost (`--vision-attn-bias`), SWA Image Pinning (`--vision-swa-pin`) & 1-Pass Batched VCD (`--vision-vcd-alpha`)**
 19. **Smooth Sampling (`--smoothing-factor`, Kalomaze `smooth-sampling-v1`)**
+20. **GGUF Tensor Alignment & Metadata-Only First Split (`--alignment`, `--no-tensor-first-split`)**
 
 ---
 
@@ -418,6 +419,24 @@ Implements Kalomaze's `smooth-sampling-v1` sigmoid logit rescaling sampler as a 
 
 ---
 
+## 20. GGUF Tensor Alignment & Metadata-Only First Split (`llama-quantize`)
+
+Supports block-level filesystem deduplication (e.g. ZFS `recordsize`, Btrfs/XFS reflinks, ReFS) across quant variants of the same base model using standard GGUF metadata and split conventions, remaining 100% loadable by stock `llama.cpp`.
+
+- **GGUF alignment propagation (`ggml/src/gguf.cpp`):**
+  - `gguf_set_val_u32()` and `gguf_remove_key()` now update `ctx->alignment` and recompute stored tensor offsets whenever `general.alignment` is set or removed.
+- **New `llama-quantize` flags (`tools/quantize/quantize.cpp`, `src/llama-quant.cpp`):**
+  - `--alignment <N>` (power of 2 >= 32; supports `b`, `k`/`kib`, `m`/`mib`, e.g. `4096`, `64K`, `128K`): sets GGUF `general.alignment` on every output file and zero-pads both the data section start and every tensor to a multiple of `N` bytes.
+  - `--no-tensor-first-split`: writes all metadata into split `00001-of-NNNNN` with 0 tensors and places all tensors in split `00002-of-NNNNN` (or shifts existing splits when combined with `--keep-split`, without duplicating an already empty first split).
+- **`llama-gguf-split` preservation (`tools/gguf-split/gguf-split.cpp`):**
+  - `--split` and `--merge` now preserve non-default `general.alignment` across all split shards and pad tensors to that alignment instead of hardcoding 32 bytes.
+- **New C API fields (`include/llama.h`):**
+  - `llama_model_quantize_params::tensor_alignment` (default `0` = inherit input or 32)
+  - `llama_model_quantize_params::no_tensor_first_split` (default `false`)
+- **Modified files:** `ggml/src/gguf.cpp`, `include/llama.h`, `src/llama-quant.cpp`, `tools/quantize/quantize.cpp`, `tools/gguf-split/gguf-split.cpp`.
+
+---
+
 ## Summary of New CLI Flags & C APIs
 
 | Area | New CLI Flags / Env Vars | New Public C API Symbols (`include/llama.h`) |
@@ -441,3 +460,4 @@ Implements Kalomaze's `smooth-sampling-v1` sigmoid logit rescaling sampler as a 
 | Dense Offload, Streaming & Borrow | `--dense-borrow` (`LLAMA_ARG_DENSE_BORROW`), `GGML_OP_OFFLOAD_MIN_BATCH` (default `16`, `24` for `CPU_REPACK`) | `llama_context_params::dense_borrow`, `ggml_backend_tensor_copy_weight_async` (`ggml-backend.h`) |
 | Visual Grounding (PAI & Batched VCD) | `--vision-attn-bias`, `--vision-swa-pin`, `--vision-vcd-alpha`, `--vision-vcd-beta` (`LLAMA_ARG_VISION_*`) | `llama_context_params::{vision_attn_bias, vision_swa_pin, vision_vcd_alpha, vision_vcd_beta}` |
 | Smooth Sampling (`smooth-sampling-v1`) | `--smoothing-factor` (`LLAMA_ARG_SMOOTHING_FACTOR`), sampler `smooth` (`o`), server JSON `"smoothing_factor"` | `llama_sampler_init_smooth` |
+| GGUF Alignment & Metadata Split | `llama-quantize`: `--alignment <N>`, `--no-tensor-first-split` (stock GGUF `general.alignment` compatible) | `llama_model_quantize_params::{tensor_alignment, no_tensor_first_split}` |

@@ -124,7 +124,8 @@ static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftyp
 static void usage(const char * executable) {
     printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n", executable);
     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file] [--prune-layers]\n");
-    printf("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude] [--state-file]\n");
+    printf("       [--keep-split] [--no-tensor-first-split] [--alignment] [--override-kv] [--dry-run] [--max-buffer-size]\n");
+    printf("       [--target-bpw] [--target-size] [--target-exclude] [--state-file]\n");
     printf("       model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
     printf("  --allow-requantize\n");
     printf("                                      allow requantizing tensors that have already been quantized\n");
@@ -158,6 +159,11 @@ static void usage(const char * executable) {
     printf("                                      WARNING: this is an advanced option, use with care.\n");
     printf("  --keep-split\n");
     printf("                                      generate quantized model in the same shards as input\n");
+    printf("  --no-tensor-first-split\n");
+    printf("                                      store metadata only in the first split file (00001-of-NNNNN) and put tensors in following splits\n");
+    printf("  --alignment N\n");
+    printf("                                      pad tensor data section and each tensor to a multiple of N bytes (sets GGUF general.alignment)\n");
+    printf("                                      must be a power of 2 >= 32; allowed units: b, k|kib, m|mib (example: 4096, 64K, 128K)\n");
     printf("  --override-kv KEY=TYPE:VALUE\n");
     printf("                                      override model metadata by key in the quantized model; may be specified multiple times.\n");
     printf("                                      WARNING: this is an advanced option, use with care.\n");
@@ -490,6 +496,50 @@ static bool parse_target_bpw(const char * data, float & target_bpw) {
     return true;
 }
 
+static bool parse_alignment(const char * data, uint32_t & alignment) {
+    if (!data || data[0] == '\0') {
+        printf("\n%s: no alignment provided\n\n", __func__);
+        return false;
+    }
+
+    char * end = nullptr;
+    const unsigned long long val = std::strtoull(data, &end, 10);
+    if (end == data || data[0] == '-' || val == 0) {
+        printf("\n%s: invalid alignment '%s'\n\n", __func__, data);
+        return false;
+    }
+
+    std::string suffix(end);
+    for (auto & c : suffix) { c = std::tolower(c); }
+
+    unsigned long long mul = 0;
+    if (suffix.empty() || suffix == "b") {
+        mul = 1;
+    } else if (suffix == "k" || suffix == "kib") {
+        mul = 1024ULL;
+    } else if (suffix == "m" || suffix == "mib") {
+        mul = 1024ULL * 1024ULL;
+    } else {
+        printf("\n%s: invalid unit '%s' in '%s'. Allowed: b, k or kib, m or mib\n\n", __func__, suffix.c_str(), data);
+        return false;
+    }
+
+    if (val > UINT32_MAX / mul) {
+        printf("\n%s: alignment '%s' exceeds 32-bit GGUF limit\n\n", __func__, data);
+        return false;
+    }
+
+    const uint32_t bytes = (uint32_t)(val * mul);
+    if (bytes < GGUF_DEFAULT_ALIGNMENT || (bytes & (bytes - 1)) != 0) {
+        printf("\n%s: alignment '%s' (%u bytes) must be a power of 2 >= %u\n\n",
+            __func__, data, bytes, (uint32_t) GGUF_DEFAULT_ALIGNMENT);
+        return false;
+    }
+
+    alignment = bytes;
+    return true;
+}
+
 static bool parse_target_size(const char * data, int64_t & target_size) {
     if (!data) {
         printf("\n%s: no target file size provided\n\n", __func__);
@@ -706,6 +756,12 @@ int llama_quantize(int argc, char ** argv) {
             }
         } else if (strcmp(argv[arg_idx], "--keep-split") == 0) {
             params.keep_split = true;
+        } else if (strcmp(argv[arg_idx], "--no-tensor-first-split") == 0) {
+            params.no_tensor_first_split = true;
+        } else if (strcmp(argv[arg_idx], "--alignment") == 0) {
+            if (arg_idx == argc-1 || !parse_alignment(argv[++arg_idx], params.tensor_alignment)) {
+                usage(argv[0]);
+            }
         } else if (strcmp(argv[arg_idx], "--max-buffer-size") == 0) {
             if (arg_idx == argc-1) {
                 usage(argv[0]);
@@ -835,6 +891,7 @@ int llama_quantize(int argc, char ** argv) {
 
     std::string ftype_str;
     std::string suffix = ".gguf";
+    const bool is_split_out = params.keep_split || params.no_tensor_first_split;
     std::vector<const char *> tmp_argv(argv, argv + argc);
     if (try_parse_ftype(argv[arg_idx], params.ftype, ftype_str)) {
         // argv[arg_idx] is the ftype directly: <input> <ftype>
@@ -847,7 +904,7 @@ int llama_quantize(int argc, char ** argv) {
 
             // export as [inp path]/ggml-model-[ftype]. Only add extension if there is no splitting
             fname_out = fpath + "ggml-model-" + ftype_str;
-            if (!params.keep_split) {
+            if (!is_split_out) {
                 fname_out += suffix;
             }
         }
@@ -858,7 +915,8 @@ int llama_quantize(int argc, char ** argv) {
     } else {
         // argv[arg_idx] is not a valid ftype, so treat it as output path: <input> <output> <ftype>
         fname_out = argv[arg_idx];
-        if (params.keep_split && fname_out.find(suffix) != std::string::npos) {
+        if (is_split_out && fname_out.size() >= suffix.size() &&
+            fname_out.compare(fname_out.size() - suffix.size(), suffix.size(), suffix) == 0) {
             fname_out = fname_out.substr(0, fname_out.length() - suffix.length());
         }
         arg_idx++;

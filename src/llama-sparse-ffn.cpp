@@ -8,18 +8,22 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <math.h>
 #include <string>
 #include <thread>
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_AMD64))
 #include <immintrin.h>
 #include <intrin.h>
 #define SPARSE_FFN_X86_SIMD 1
+#define SPARSE_FFN_NOINLINE __declspec(noinline)
 #elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
 #include <immintrin.h>
 #define SPARSE_FFN_X86_SIMD 1
+#define SPARSE_FFN_NOINLINE
 #else
 #define SPARSE_FFN_X86_SIMD 0
+#define SPARSE_FFN_NOINLINE
 #endif
 
 namespace {
@@ -67,7 +71,7 @@ static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8
 }
 
 static bool cpu_has_avx2_fma_f16c() {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_AMD64))
     static const bool supported = []() {
         int info[4] = {0, 0, 0, 0};
         __cpuid(info, 0);
@@ -80,6 +84,9 @@ static bool cpu_has_avx2_fma_f16c() {
         const bool has_osxsave = (info1[2] & (1 << 27)) != 0;
         const bool has_f16c    = (info1[2] & (1 << 29)) != 0;
         if (!has_fma || !has_osxsave || !has_f16c) {
+            return false;
+        }
+        if ((_xgetbv(0) & 0x6) != 0x6) {
             return false;
         }
         int info7[4] = {0, 0, 0, 0};
@@ -98,27 +105,23 @@ static bool cpu_has_avx2_fma_f16c() {
 static inline float fp16_to_fp32_f16c(uint16_t h) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
 }
-
-static inline uint16_t fp32_to_fp16_f16c(float f) {
-    return (uint16_t) _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT));
-}
 #endif
 
 static inline float act_scalar(float x, int32_t act_op) {
     if (act_op == 0) {
         const float c = 0.7978845608028654f;
-        return 0.5f * x * (1.0f + std::tanhf(c * x * (1.0f + 0.044715f * x * x)));
+        return 0.5f * x * (1.0f + tanhf(c * x * (1.0f + 0.044715f * x * x)));
     }
     if (act_op == 1) {
-        return x / (1.0f + std::expf(-x));
+        return x / (1.0f + expf(-x));
     }
-    return 0.5f * x * (1.0f + std::erff(x * 0.7071067811865475f));
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
 }
 
 // Monotonic log-magnitude bucket in [0, 511] (16 bins per power of 2, ~9% energy width)
 static inline int mag_bucket(float a) {
     uint32_t u = 0;
-    const float fa = std::fabs(a);
+    const float fa = fabsf(a);
     std::memcpy(&u, &fa, sizeof(u));
     const int b = (int) (u >> 19) - 1792;
     return b < 0 ? 0 : (b >= MAG_BINS ? MAG_BINS - 1 : b);
@@ -145,7 +148,7 @@ static int select_energy_min_bucket(
     for (int32_t j = 0; j < n_ff; ++j) {
         const float a = act_scalar(gate[j], act_op);
         act_out[j] = a;
-        const float sc = std::fabs(a) * neuron_scale[j];
+        const float sc = fabsf(a) * neuron_scale[j];
         score_out[j] = sc;
         tot_mass += (double) sc;
         bin_mass[mag_bucket(sc)] += (double) sc;
@@ -173,7 +176,7 @@ static void quantize_row_q4_0_fast(const float * x, sffn_block_q4_0 * dst, int32
         float amax = 0.0f;
         float maxv = 0.0f;
         for (int l = 0; l < 32; ++l) {
-            const float av = std::fabs(xp[l]);
+            const float av = fabsf(xp[l]);
             if (av > amax) {
                 amax = av;
                 maxv = xp[l];
@@ -181,12 +184,8 @@ static void quantize_row_q4_0_fast(const float * x, sffn_block_q4_0 * dst, int32
         }
         const float d  = maxv / -8.0f;
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
-#if SPARSE_FFN_X86_SIMD
-        dst[i].d = f16c ? fp32_to_fp16_f16c(d) : ggml_fp32_to_fp16(d);
-#else
         (void) f16c;
         dst[i].d = ggml_fp32_to_fp16(d);
-#endif
         for (int l = 0; l < 16; ++l) {
             int q0 = (int) (xp[l]      * id + 8.5f);
             int q1 = (int) (xp[l + 16] * id + 8.5f);
@@ -203,19 +202,15 @@ static void quantize_row_q8_0_fast(const float * x, sffn_block_q8_0 * dst, int32
         const float * xp = x + i * 32;
         float amax = 0.0f;
         for (int l = 0; l < 32; ++l) {
-            const float av = std::fabs(xp[l]);
+            const float av = fabsf(xp[l]);
             if (av > amax) amax = av;
         }
         const float d  = amax / 127.0f;
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
-#if SPARSE_FFN_X86_SIMD
-        dst[i].d = f16c ? fp32_to_fp16_f16c(d) : ggml_fp32_to_fp16(d);
-#else
         (void) f16c;
         dst[i].d = ggml_fp32_to_fp16(d);
-#endif
         for (int l = 0; l < 32; ++l) {
-            const int q = (int) std::lround(xp[l] * id);
+            const int q = (int) lroundf(xp[l] * id);
             dst[i].qs[l] = (int8_t) (q < -127 ? -127 : (q > 127 ? 127 : q));
         }
     }
@@ -228,7 +223,7 @@ static void quantize_row_q8_K_fast(const float * x, sffn_block_q8_K * y, int32_t
         float amax = 0.0f;
         float maxv = 0.0f;
         for (int j = 0; j < 256; ++j) {
-            const float ax = std::fabs(xp[j]);
+            const float ax = fabsf(xp[j]);
             if (ax > amax) {
                 amax = ax;
                 maxv = xp[j];
@@ -246,7 +241,7 @@ static void quantize_row_q8_K_fast(const float * x, sffn_block_q8_K * y, int32_t
             int sum = 0;
             for (int l = 0; l < 16; ++l) {
                 const int idx = g * 16 + l;
-                int v = (int) std::lrintf(iscale * xp[idx]);
+                int v = (int) lrintf(iscale * xp[idx]);
                 v = v < -127 ? -127 : (v > 127 ? 127 : v);
                 y[i].qs[idx] = (int8_t) v;
                 sum += v;
@@ -367,7 +362,7 @@ static inline __m256i get_scale_shuffle_k4(int i) {
     return _mm256_loadu_si256((const __m256i *) k_shuffle + i);
 }
 
-static float dot_q4_K_q8_K_avx2(const sffn_block_q4_K * x, const sffn_block_q8_K * y, int32_t n_embd) {
+SPARSE_FFN_NOINLINE static float dot_q4_K_q8_K_avx2(const sffn_block_q4_K * x, const sffn_block_q8_K * y, int32_t n_embd) {
     const int nb = n_embd / 256;
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;
@@ -432,7 +427,7 @@ static float dot_q4_K_q8_K_avx2(const sffn_block_q4_K * x, const sffn_block_q8_K
     return hsum256_ps(acc) + _mm_cvtss_f32(acc_m);
 }
 
-static void dequant_q4_0_avx2(const sffn_block_q4_0 * blocks, float * dst, int32_t n_embd) {
+SPARSE_FFN_NOINLINE static void dequant_q4_0_avx2(const sffn_block_q4_0 * blocks, float * dst, int32_t n_embd) {
     const int nb = n_embd / 32;
     const __m128i mask_lo = _mm_set1_epi8(0x0F);
     const __m128i v8      = _mm_set1_epi8(8);
@@ -451,7 +446,7 @@ static void dequant_q4_0_avx2(const sffn_block_q4_0 * blocks, float * dst, int32
     }
 }
 
-static void dequant_q8_0_avx2(const sffn_block_q8_0 * blocks, float * dst, int32_t n_embd) {
+SPARSE_FFN_NOINLINE static void dequant_q8_0_avx2(const sffn_block_q8_0 * blocks, float * dst, int32_t n_embd) {
     const int nb = n_embd / 32;
     for (int i = 0; i < nb; ++i) {
         const __m256 vd = _mm256_set1_ps(fp16_to_fp32_f16c(blocks[i].d));
@@ -464,7 +459,7 @@ static void dequant_q8_0_avx2(const sffn_block_q8_0 * blocks, float * dst, int32
     }
 }
 
-static void axpy_f32_avx2(float * y, const float * x, int32_t n_embd, float alpha) {
+SPARSE_FFN_NOINLINE static void axpy_f32_avx2(float * y, const float * x, int32_t n_embd, float alpha) {
     const __m256 va = _mm256_set1_ps(alpha);
     int32_t i = 0;
     for (; i + 31 < n_embd; i += 32) {
@@ -481,7 +476,7 @@ static void axpy_f32_avx2(float * y, const float * x, int32_t n_embd, float alph
     }
 }
 
-static void axpy_q4_0_avx2(float * y, const sffn_block_q4_0 * blocks, int32_t n_embd, float alpha) {
+SPARSE_FFN_NOINLINE static void axpy_q4_0_avx2(float * y, const sffn_block_q4_0 * blocks, int32_t n_embd, float alpha) {
     const int nb = n_embd / 32;
     const __m128i mask_lo = _mm_set1_epi8(0x0F);
     const __m128i v8      = _mm_set1_epi8(8);
@@ -505,7 +500,7 @@ static void axpy_q4_0_avx2(float * y, const sffn_block_q4_0 * blocks, int32_t n_
     }
 }
 
-static void axpy_q8_0_avx2(float * y, const sffn_block_q8_0 * blocks, int32_t n_embd, float alpha) {
+SPARSE_FFN_NOINLINE static void axpy_q8_0_avx2(float * y, const sffn_block_q8_0 * blocks, int32_t n_embd, float alpha) {
     const int nb = n_embd / 32;
     for (int i = 0; i < nb; ++i) {
         const __m256 vd = _mm256_set1_ps(alpha * fp16_to_fp32_f16c(blocks[i].d));
@@ -516,6 +511,30 @@ static void axpy_q8_0_avx2(float * y, const sffn_block_q8_0 * blocks, int32_t n_
             const __m256  qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
             _mm256_storeu_ps(yp + l, _mm256_fmadd_ps(qf, vd, _mm256_loadu_ps(yp + l)));
         }
+    }
+}
+
+SPARSE_FFN_NOINLINE static float dot_f32_avx2(const float * a, const float * b, int32_t n) {
+    __m256 acc = _mm256_setzero_ps();
+    int32_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    }
+    float sum = hsum256_ps(acc);
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+SPARSE_FFN_NOINLINE static void add_f32_avx2(float * dst, const float * src, size_t n) {
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 d = _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i));
+        _mm256_storeu_ps(dst + i, d);
+    }
+    for (; i < n; ++i) {
+        dst[i] += src[i];
     }
 }
 #endif
@@ -543,21 +562,12 @@ static float dot_up_row(
 
     const auto * traits = ggml_get_type_traits(up->type);
     traits->to_float(row_ptr, tmp_row, n_embd);
-    float sum = 0.0f;
 #if SPARSE_FFN_X86_SIMD
     if (avx2) {
-        __m256 acc = _mm256_setzero_ps();
-        int32_t i = 0;
-        for (; i + 7 < n_embd; i += 8) {
-            acc = _mm256_fmadd_ps(_mm256_loadu_ps(tmp_row + i), _mm256_loadu_ps(x + i), acc);
-        }
-        sum = hsum256_ps(acc);
-        for (; i < n_embd; ++i) {
-            sum += tmp_row[i] * x[i];
-        }
-        return sum;
+        return dot_f32_avx2(tmp_row, x, n_embd);
     }
 #endif
+    float sum = 0.0f;
     for (int32_t i = 0; i < n_embd; ++i) {
         sum += tmp_row[i] * x[i];
     }
@@ -1112,16 +1122,13 @@ void llama_sparse_ffn_cache::compute_op(
         std::memcpy(dst_all, parent->thread_y.data(), total_floats * sizeof(float));
         for (int w = 1; w < n_th; ++w) {
             const float * src = parent->thread_y.data() + (size_t) w * total_floats;
-            size_t i = 0;
 #if SPARSE_FFN_X86_SIMD
             if (avx2) {
-                for (; i + 7 < total_floats; i += 8) {
-                    __m256 d = _mm256_add_ps(_mm256_loadu_ps(dst_all + i), _mm256_loadu_ps(src + i));
-                    _mm256_storeu_ps(dst_all + i, d);
-                }
+                add_f32_avx2(dst_all, src, total_floats);
+                continue;
             }
 #endif
-            for (; i < total_floats; ++i) {
+            for (size_t i = 0; i < total_floats; ++i) {
                 dst_all[i] += src[i];
             }
         }

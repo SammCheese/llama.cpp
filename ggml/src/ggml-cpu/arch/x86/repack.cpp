@@ -6557,6 +6557,7 @@ static inline __m256i ggml_x86_dot8_u8_i8_x8(
 #endif
 
 void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__)
     const int qk = QK_K;
     const int nb = n / qk;
     const int ncols_interleaved = 8;
@@ -6564,10 +6565,6 @@ void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     assert(n % qk == 0);
     assert(nc % ncols_interleaved == 0);
 
-    UNUSED(bs);
-    UNUSED(nr);
-
-#if defined(__AVX2__)
     const __m256i m4b    = _mm256_set1_epi8(0x0F);
     const __m256i m2b    = _mm256_set1_epi8(0x03);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -6582,7 +6579,7 @@ void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             __m256 acc = _mm256_setzero_ps();
 
             for (int l = 0; l < nb; l++) {
-                const __m256 col_d = GGML_F32Cx8_LOAD(b_ptr[l].d);
+                const __m256 col_d = GGML_F32Cx8_LOAD(const_cast<ggml_fp16_t *>(b_ptr[l].d));
                 const __m256 row_d = _mm256_set1_ps(a_ptr[l].d);
                 __m256i iacc = _mm256_setzero_si256();
 
@@ -6624,7 +6621,7 @@ void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     iacc = _mm256_add_epi32(iacc, _mm256_mullo_epi32(sumi_h, sc_h));
                 }
 
-                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc), _mm256_mul_ps(col_d, row_d), acc);
+                acc = GGML_F32x8_FMA(acc, _mm256_cvtepi32_ps(iacc), _mm256_mul_ps(col_d, row_d));
             }
 
             _mm256_storeu_ps(s + y * bs + x * ncols_interleaved, acc);
@@ -6636,6 +6633,7 @@ void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 }
 
 void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__)
     const int qk = QK_K;
     const int nb = n / qk;
     const int ncols_interleaved = 8;
@@ -6644,7 +6642,6 @@ void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     assert(nr % 4 == 0);
     assert(nc % ncols_interleaved == 0);
 
-#if defined(__AVX2__)
     const __m256i m4b    = _mm256_set1_epi8(0x0F);
     const __m256i m2b    = _mm256_set1_epi8(0x03);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -6662,7 +6659,7 @@ void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             };
 
             for (int l = 0; l < nb; l++) {
-                const __m256 col_d = GGML_F32Cx8_LOAD(b_ptr[l].d);
+                const __m256 col_d = GGML_F32Cx8_LOAD(const_cast<ggml_fp16_t *>(b_ptr[l].d));
                 __m256i iacc[4] = {
                     _mm256_setzero_si256(), _mm256_setzero_si256(),
                     _mm256_setzero_si256(), _mm256_setzero_si256()
@@ -6710,7 +6707,7 @@ void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
                 for (int m = 0; m < 4; m++) {
                     const __m256 row_d = _mm256_set1_ps(a_ptr[l].d[m]);
-                    acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc[m]), _mm256_mul_ps(col_d, row_d), acc[m]);
+                    acc[m] = GGML_F32x8_FMA(acc[m], _mm256_cvtepi32_ps(iacc[m]), _mm256_mul_ps(col_d, row_d));
                 }
             }
 

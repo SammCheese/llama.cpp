@@ -83,6 +83,7 @@ struct llama_cparams {
 
     float    adhd;
     uint32_t adhd_seed;
+    bool     adhd_no_kv_fog;
 
     int32_t  n_cpu_kv;
     bool     moe_cache_borrow;

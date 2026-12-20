@@ -119,6 +119,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_limits(0.0f, 2.0f)
         ->set_desc("ADHD sampler strength in [0.0, 2.0] (0 = disabled, typical 0.3..1.0)"));
 
+    add((new field_num("adhd_safe", params.sampling.adhd_safe))
+        ->set_limits(0.0f, 2.0f)
+        ->set_desc("Safe ADHD sampler strength in [0.0, 2.0] with tighter temperature and jitter caps (0 = disabled, typical 0.3..1.0)"));
+
     add((new field_num("typical_p", params.sampling.typ_p))
         // ->set_limits(0.0f, 1.0f) // what's the valid range?
         ->set_desc("Enable locally typical sampling with parameter p (1.0 = disabled)"));

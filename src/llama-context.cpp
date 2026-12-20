@@ -444,6 +444,7 @@ llama_context::llama_context(
 
     cparams.adhd                   = std::clamp(params.adhd, 0.0f, 2.0f);
     cparams.adhd_seed              = params.adhd_seed == LLAMA_DEFAULT_SEED ? (uint32_t) std::random_device{}() : params.adhd_seed;
+    cparams.adhd_no_kv_fog         = params.adhd_no_kv_fog;
 
     cparams.n_cpu_kv               = std::max<int32_t>(0, params.n_cpu_kv);
     cparams.moe_cache_borrow       = params.moe_cache_borrow;
@@ -5805,6 +5806,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_borrow            =*/ false,
         /*.dense_borrow                =*/ false,
         /*.vision_swa_pin              =*/ false,
+        /*.adhd_no_kv_fog              =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

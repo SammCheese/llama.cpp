@@ -3341,9 +3341,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("adhd must be in [0.0, 2.0]");
             }
             params.adhd = v;
+            params.adhd_no_kv_fog = false;
             params.sampling.adhd = v;
+            params.sampling.adhd_safe = 0.0f;
         }
     ).set_env("LLAMA_ARG_ADHD"));
+    add_opt(common_arg(
+        {"--adhd-safe"}, "F",
+        string_format("enable safe ADHD mode: MoE router drift and tangent sampler without KV fog and with lower temperature spiking in [0.0, 2.0] (default: %.2f; 0.0 = disabled, typical 0.3..1.0)", params.sampling.adhd_safe),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 2.0f) {
+                throw std::invalid_argument("adhd-safe must be in [0.0, 2.0]");
+            }
+            params.adhd = v;
+            params.adhd_no_kv_fog = true;
+            params.sampling.adhd = 0.0f;
+            params.sampling.adhd_safe = v;
+        }
+    ).set_env("LLAMA_ARG_ADHD_SAFE"));
     add_opt(common_arg(
         {"-nckv", "--n-cpu-kv"}, "N",
         "keep the KV cache of the first N offloaded layers in the CPU (for hybrid SWA models, non-SWA layers are moved first)",

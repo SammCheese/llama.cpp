@@ -248,6 +248,7 @@ struct common_params_sampling {
     float   xtc_probability    = 0.00f;  // 0.0 = disabled
     float   xtc_threshold      = 0.10f;  // > 0.5 disables XTC
     float   adhd               = 0.00f;  // 0.0 = disabled, typical 0.3..1.0
+    float   adhd_safe          = 0.00f;  // 0.0 = disabled, typical 0.3..1.0 (no KV fog, tighter temp/jitter caps)
     float   smoothing_factor   = 0.00f;  // 0.0 = disabled, typical 2.5..7.5 (sigmoid logit rescaling)
     float   typ_p              = 1.00f;  // typical_p, 1.0 = disabled
     float   temp               = 0.80f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities
@@ -672,6 +673,7 @@ struct common_params {
     float    moe_adaptive_p         = 0.0f;  // cumulative router mass threshold in (0, 1) to prune excess tail experts (0.0 = disabled)
 
     float    adhd                   = 0.0f;  // ADHD mode strength in [0.0, 2.0] (0.0 = disabled, typical 0.3..1.0)
+    bool     adhd_no_kv_fog         = false; // disable KV attention working-memory fog in ADHD mode (used by --adhd-safe)
 
     int32_t  n_cpu_kv               = 0;     // keep KV cache of first N offloaded layers in CPU (ISWA prioritizes non-SWA layers)
     bool     cpu_p_cores            = false; // restrict CPU threads to physical performance cores (skip E-cores and SMT siblings)

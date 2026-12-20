@@ -4404,6 +4404,7 @@ struct llama_sampler_adhd {
     const struct llama_vocab * vocab;
     const float                strength;
     const uint32_t             seed;
+    const bool                 safe;
           uint32_t             seed_cur;
 
     std::vector<uint16_t>      tok_flags;
@@ -4528,8 +4529,9 @@ static std::vector<uint16_t> llama_sampler_adhd_build_flags(const struct llama_v
     return flags;
 }
 
-static const char * llama_sampler_adhd_name(const struct llama_sampler * /*smpl*/) {
-    return "adhd";
+static const char * llama_sampler_adhd_name(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_adhd *) smpl->ctx;
+    return ctx->safe ? "adhd_safe" : "adhd";
 }
 
 static void llama_sampler_adhd_accept(struct llama_sampler * smpl, llama_token token) {
@@ -4614,7 +4616,9 @@ static void llama_sampler_adhd_apply(struct llama_sampler * smpl, llama_token_da
     ctx->last_top1_p = sum_exp > 0.0 ? (float) (1.0 / sum_exp) : 1.0f;
 
     // dynamic focus-wave temperature: hyperfocus sharpens slightly, boredom warms up
-    const float temp_mult = std::clamp(1.0f + s * (0.45f * ctx->boredom - 0.20f * ctx->focus_state), 0.72f, 1.75f);
+    const float temp_mult = ctx->safe
+        ? std::clamp(1.0f + s * (0.24f * ctx->boredom - 0.14f * ctx->focus_state), 0.80f, 1.28f)
+        : std::clamp(1.0f + s * (0.45f * ctx->boredom - 0.20f * ctx->focus_state), 0.72f, 1.75f);
     const float inv_temp  = 1.0f / temp_mult;
 
     // boundary-gated tangent nudges (lifts plausible pivots competitively close to max_logit so min_p keeps them)
@@ -4646,7 +4650,7 @@ static void llama_sampler_adhd_apply(struct llama_sampler * smpl, llama_token_da
         }
     }
 
-    const float jitter_std  = 0.28f * s * (0.25f + 0.75f * ctx->boredom);
+    const float jitter_std  = (ctx->safe ? 0.16f : 0.28f) * s * (0.25f + 0.75f * ctx->boredom);
     const float novelty_pen = 0.45f * s * (0.5f + 0.5f * ctx->boredom);
     const uint32_t eog_win  = (uint32_t) (100.0f * std::min(s, 1.5f));
     const float eog_pen     = (eog_win > 0 && ctx->n_generated < eog_win && ctx->boredom < 0.80f)
@@ -4725,7 +4729,9 @@ static void llama_sampler_adhd_reset(struct llama_sampler * smpl) {
 
 static struct llama_sampler * llama_sampler_adhd_clone(const struct llama_sampler * smpl) {
     const auto * ctx = (const llama_sampler_adhd *) smpl->ctx;
-    auto * result = llama_sampler_init_adhd(ctx->vocab, ctx->strength, ctx->seed);
+    auto * result = ctx->safe
+        ? llama_sampler_init_adhd_safe(ctx->vocab, ctx->strength, ctx->seed)
+        : llama_sampler_init_adhd(ctx->vocab, ctx->strength, ctx->seed);
     auto * dst = (llama_sampler_adhd *) result->ctx;
     dst->seed_cur           = ctx->seed_cur;
     dst->recent_counts      = ctx->recent_counts;
@@ -4761,12 +4767,13 @@ static struct llama_sampler_i llama_sampler_adhd_i = {
     /* .copy_state        = */ nullptr,
 };
 
-struct llama_sampler * llama_sampler_init_adhd(
+static struct llama_sampler * llama_sampler_init_adhd_impl(
         const struct llama_vocab * vocab,
                            float   strength,
-                        uint32_t   seed) {
+                        uint32_t   seed,
+                            bool   safe) {
     if (vocab == nullptr || strength <= 0.0f) {
-        return llama_sampler_init_empty("?adhd");
+        return llama_sampler_init_empty(safe ? "?adhd_safe" : "?adhd");
     }
 
     const float clamped = std::clamp(strength, 0.0f, 2.0f);
@@ -4780,6 +4787,7 @@ struct llama_sampler * llama_sampler_init_adhd(
             /* .vocab              = */ vocab,
             /* .strength           = */ clamped,
             /* .seed               = */ seed,
+            /* .safe               = */ safe,
             /* .seed_cur           = */ seed_cur,
             /* .tok_flags          = */ std::move(flags),
             /* .recent_counts      = */ std::vector<uint8_t>(n_vocab, 0),
@@ -4795,6 +4803,20 @@ struct llama_sampler * llama_sampler_init_adhd(
             /* .rng                = */ std::mt19937(seed_cur),
         }
     );
+}
+
+struct llama_sampler * llama_sampler_init_adhd(
+        const struct llama_vocab * vocab,
+                           float   strength,
+                        uint32_t   seed) {
+    return llama_sampler_init_adhd_impl(vocab, strength, seed, false);
+}
+
+struct llama_sampler * llama_sampler_init_adhd_safe(
+        const struct llama_vocab * vocab,
+                           float   strength,
+                        uint32_t   seed) {
+    return llama_sampler_init_adhd_impl(vocab, strength, seed, true);
 }
 
 void llama_sampler_copy(const struct llama_sampler * src, struct llama_sampler * dst) {

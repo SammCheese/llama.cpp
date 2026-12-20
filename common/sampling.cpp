@@ -178,11 +178,11 @@ std::string common_params_sampling::print() const {
     snprintf(result, sizeof(result),
             "\trepeat_last_n = %d, repeat_penalty = %.3f, frequency_penalty = %.3f, presence_penalty = %.3f\n"
             "\tdry_multiplier = %.3f, dry_base = %.3f, dry_allowed_length = %d, dry_penalty_last_n = %d\n"
-            "\ttop_k = %d, top_p = %.3f, min_p = %.3f, xtc_probability = %.3f, xtc_threshold = %.3f, typical_p = %.3f, top_n_sigma = %.3f, smoothing_factor = %.3f, temp = %.3f, adhd = %.3f\n"
+            "\ttop_k = %d, top_p = %.3f, min_p = %.3f, xtc_probability = %.3f, xtc_threshold = %.3f, typical_p = %.3f, top_n_sigma = %.3f, smoothing_factor = %.3f, temp = %.3f, adhd = %.3f, adhd_safe = %.3f\n"
             "\tmirostat = %d, mirostat_lr = %.3f, mirostat_ent = %.3f, adaptive_target = %.3f, adaptive_decay = %.3f",
             penalty_last_n, penalty_repeat, penalty_freq, penalty_present,
             dry_multiplier, dry_base, dry_allowed_length, dry_penalty_last_n,
-            top_k, top_p, min_p, xtc_probability, xtc_threshold, typ_p, top_n_sigma, smoothing_factor, temp, adhd,
+            top_k, top_p, min_p, xtc_probability, xtc_threshold, typ_p, top_n_sigma, smoothing_factor, temp, adhd, adhd_safe,
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay);
 
     return std::string(result);
@@ -349,7 +349,9 @@ struct common_sampler * common_sampler_init(
         }
     }
 
-    if (params.adhd > 0.0f) {
+    if (params.adhd_safe > 0.0f) {
+        samplers.push_back(llama_sampler_init_adhd_safe(vocab, params.adhd_safe, params.seed));
+    } else if (params.adhd > 0.0f) {
         samplers.push_back(llama_sampler_init_adhd(vocab, params.adhd, params.seed));
     }
 
@@ -446,7 +448,7 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
-    if (params.adhd > 0.0f && params.backend_sampling) {
+    if ((params.adhd > 0.0f || params.adhd_safe > 0.0f) && params.backend_sampling) {
         params.backend_sampling = false;
     }
 

@@ -462,6 +462,7 @@ extern "C" {
         bool moe_cache_borrow;       // borrow MoE cache VRAM for large prefill compute buffers and restore it for decode
         bool dense_borrow;           // cache extra CPU dense FFN layers in spare/borrowed VRAM during decode, releasing for large prefills
         bool vision_swa_pin;         // keep multimodal KV cells visible in SWA layers beyond the sliding window
+        bool adhd_no_kv_fog;         // disable KV attention working-memory fog in ADHD mode (used by adhd_safe)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -1754,6 +1755,12 @@ extern "C" {
 
     // ADHD sampler: boredom-driven focus wave, mild novelty preference, and clause-boundary tangent nudges
     LLAMA_API struct llama_sampler * llama_sampler_init_adhd(
+        const struct llama_vocab * vocab,
+                           float   strength,
+                        uint32_t   seed);
+
+    // Safe ADHD sampler: same novelty and tangent pivots as adhd, with tighter temperature/jitter caps
+    LLAMA_API struct llama_sampler * llama_sampler_init_adhd_safe(
         const struct llama_vocab * vocab,
                            float   strength,
                         uint32_t   seed);

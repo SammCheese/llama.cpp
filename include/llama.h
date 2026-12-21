@@ -441,6 +441,10 @@ extern "C" {
         float    vision_vcd_beta;        // VCD: adaptive plausibility cutoff relative to max grounded prob (default: 0.1)
         float    ffn_sparse_energy;      // dynamic sparse CPU FFN energy target in (0, 1] for gated dense FFNs (0.0 = off, typical 0.95..0.99)
 
+        // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+        // Linux and macOS only [EXPERIMENTAL]
+        const char * kv_offload_dir;
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

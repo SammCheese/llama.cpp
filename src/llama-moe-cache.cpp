@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 
+#include "llama-adapter.h"
 #include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -3383,8 +3384,27 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         g.res->add_input(std::move(input));
     }
 
-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
+    // check whether any active LoRA adapts this layer's routed experts
+    bool has_expert_lora = false;
+    if (g.loras != nullptr && !g.loras->empty()) {
+        for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+            if (w == nullptr) {
+                continue;
+            }
+            for (const auto & lora : *g.loras) {
+                if (lora.first->get_weight(w) != nullptr) {
+                    has_expert_lora = true;
+                    break;
+                }
+            }
+            if (has_expert_lora) {
+                break;
+            }
+        }
+    }
+
+    // part of the misses may be computed from the host experts, but not with weights before the FFN, expert LoRAs or rotated experts
+    bool cpu_part = !layer.weight_before_ffn && !has_expert_lora;
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
@@ -3459,7 +3479,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        const bool two_pass = !layer.biases && !has_expert_lora;
 
         llama_moe_cache_lookup res;
         res.il    = il;

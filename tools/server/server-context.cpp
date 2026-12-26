@@ -4190,20 +4190,59 @@ private:
         cp.mode           = params_base.kv_compact_mode;
         cp.recompact_beta = true;
 
+        // Protect the full system prompt [0, n_system) up to 1/3 of available context so persona/tool rules stay intact.
+        if (slot.prompt.n_system > cp.n_sink && slot.prompt.n_tokens() >= slot.prompt.n_system) {
+            const int32_t avail    = std::max<int32_t>(0, slot.n_ctx - cp.n_recent - extra_tokens_needed);
+            const int32_t max_sys  = std::max<int32_t>(cp.n_sink, avail / 3);
+            cp.n_sink = std::min<int32_t>(slot.prompt.n_system, max_sys);
+        }
+
+        // Protect the active user message and assistant turn header from mid-turn compaction,
+        // capped to half the remaining compactable budget so very long user prompts cannot starve compaction.
+        int32_t prot_est = 0;
+        if (slot.task && slot.prompt.last_user_pos >= 0 && slot.prompt.n_tokens() > slot.prompt.last_user_pos) {
+            const int32_t end_idx = std::min<int32_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
+            if (end_idx > slot.prompt.last_user_pos) {
+                llama_pos p0 = slot.prompt.tokens.pos_next(slot.prompt.last_user_pos);
+                const llama_pos p1 = slot.prompt.tokens.pos_next(end_idx);
+                const int32_t max_prot = std::max<int32_t>(0, (slot.n_ctx - cp.n_sink - cp.n_recent - extra_tokens_needed) / 2);
+                if (p1 > p0 && max_prot > 0) {
+                    if (p1 - p0 > max_prot) {
+                        p0 = p1 - max_prot;
+                    }
+                    cp.protect_p0 = p0;
+                    cp.protect_p1 = p1;
+                    prot_est = (int32_t) (p1 - p0);
+                }
+            }
+        }
+
         // If extra_tokens_needed would still overflow n_ctx after ratio compaction, tighten target_tokens to fit
-        const int32_t T = used - cp.n_sink - cp.n_recent;
+        const int32_t T = used - params_base.kv_compact_sink - cp.n_recent;
         if (T <= cp.min_keep) {
             return false;
         }
-        if (used + extra_tokens_needed >= slot.n_ctx - 2) {
-            const int32_t max_mid_to_fit = slot.n_ctx - 4 - cp.n_sink - cp.n_recent - extra_tokens_needed;
+        const bool near_full = used + extra_tokens_needed >= slot.n_ctx - 2;
+        if (near_full) {
+            const int32_t max_mid_to_fit = slot.n_ctx - 4 - cp.n_sink - cp.n_recent - prot_est - extra_tokens_needed;
             if (max_mid_to_fit >= cp.min_keep) {
                 cp.target_tokens = cp.target_tokens > 0 ? std::min(cp.target_tokens, max_mid_to_fit) : max_mid_to_fit;
             }
         }
 
         const int64_t t0 = ggml_time_us();
-        const int32_t freed = llama_kv_compact_seq(ctx_tgt, slot.id, cp);
+        int32_t freed = llama_kv_compact_seq(ctx_tgt, slot.id, cp);
+        if (freed == 0 && near_full && (cp.protect_p0 >= 0 || cp.n_sink > params_base.kv_compact_sink)) {
+            cp.protect_p0    = -1;
+            cp.protect_p1    = -1;
+            cp.n_sink        = params_base.kv_compact_sink;
+            cp.target_tokens = params_base.kv_compact_target;
+            const int32_t max_mid_to_fit = slot.n_ctx - 4 - cp.n_sink - cp.n_recent - extra_tokens_needed;
+            if (max_mid_to_fit >= cp.min_keep) {
+                cp.target_tokens = cp.target_tokens > 0 ? std::min(cp.target_tokens, max_mid_to_fit) : max_mid_to_fit;
+            }
+            freed = llama_kv_compact_seq(ctx_tgt, slot.id, cp);
+        }
         if (freed <= 0) {
             if (freed < 0) {
                 SLT_WRN(slot, "KV compaction returned error %d\n", freed);
@@ -4215,8 +4254,9 @@ private:
         slot.kv_compact_pos_end = std::max(slot.kv_compact_pos_end, slot.prompt.n_tokens() - cp.n_recent);
         slot.prompt.checkpoints.clear();
 
-        SLT_INF(slot, "KV compaction freed %d cells in %.1f ms (mode=%d, physical %d -> %d / %d, logical %d)\n",
-                freed, (ggml_time_us() - t0) / 1000.0, cp.mode, used, used - freed, slot.n_ctx, slot.prompt.n_tokens());
+        SLT_INF(slot, "KV compaction freed %d cells in %.1f ms (mode=%d, physical %d -> %d / %d, logical %d, sink=%d, prot=[%d,%d))\n",
+                freed, (ggml_time_us() - t0) / 1000.0, cp.mode, used, used - freed, slot.n_ctx, slot.prompt.n_tokens(),
+                cp.n_sink, (int) cp.protect_p0, (int) cp.protect_p1);
         return true;
     }
 

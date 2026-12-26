@@ -4,8 +4,12 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-msa.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-model.h"
 
@@ -19,6 +23,170 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_AMD64))
+#include <immintrin.h>
+#include <intrin.h>
+#define KVC_X86_SIMD 1
+#define KVC_NOINLINE __declspec(noinline)
+#elif defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define KVC_X86_SIMD 1
+#define KVC_NOINLINE
+#else
+#define KVC_X86_SIMD 0
+#define KVC_NOINLINE
+#endif
+
+static bool kvc_has_avx2_fma() {
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_AMD64))
+    static const bool supported = []() {
+        int info[4] = {0, 0, 0, 0};
+        __cpuid(info, 0);
+        if (info[0] < 7) {
+            return false;
+        }
+        int info1[4] = {0, 0, 0, 0};
+        __cpuid(info1, 1);
+        const bool has_fma     = (info1[2] & (1 << 12)) != 0;
+        const bool has_osxsave = (info1[2] & (1 << 27)) != 0;
+        if (!has_fma || !has_osxsave || (_xgetbv(0) & 0x6) != 0x6) {
+            return false;
+        }
+        int info7[4] = {0, 0, 0, 0};
+        __cpuidex(info7, 7, 0);
+        return (info7[1] & (1 << 5)) != 0;
+    }();
+    return supported;
+#elif defined(__AVX2__) && defined(__FMA__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+#if KVC_X86_SIMD
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s  = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(s);
+    s = _mm_add_ps(s, sh);
+    sh = _mm_movehl_ps(sh, s);
+    s = _mm_add_ss(s, sh);
+    return _mm_cvtss_f32(s);
+}
+
+KVC_NOINLINE static float dot_f32_avx2(const float * a, const float * b, int32_t n) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int32_t d = 0;
+    for (; d + 15 < n; d += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d),     _mm256_loadu_ps(b + d),     acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8), _mm256_loadu_ps(b + d + 8), acc1);
+    }
+    for (; d + 7 < n; d += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), acc0);
+    }
+    float s = hsum256_ps(_mm256_add_ps(acc0, acc1));
+    for (; d < n; ++d) {
+        s += a[d] * b[d];
+    }
+    return s;
+}
+
+KVC_NOINLINE static void dot4_f32_avx2(
+        const float * q,
+        const float * k0, const float * k1, const float * k2, const float * k3,
+        int32_t n,
+        float & o0, float & o1, float & o2, float & o3) {
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    int32_t d = 0;
+    for (; d + 7 < n; d += 8) {
+        __m256 qv = _mm256_loadu_ps(q + d);
+        a0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k0 + d), a0);
+        a1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k1 + d), a1);
+        a2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k2 + d), a2);
+        a3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k3 + d), a3);
+    }
+    float s0 = hsum256_ps(a0);
+    float s1 = hsum256_ps(a1);
+    float s2 = hsum256_ps(a2);
+    float s3 = hsum256_ps(a3);
+    for (; d < n; ++d) {
+        const float qv = q[d];
+        s0 += qv * k0[d];
+        s1 += qv * k1[d];
+        s2 += qv * k2[d];
+        s3 += qv * k3[d];
+    }
+    o0 = s0; o1 = s1; o2 = s2; o3 = s3;
+}
+
+KVC_NOINLINE static void fmadd_f64_avx2(double * dst, const double * src, double alpha, int32_t n) {
+    __m256d av = _mm256_set1_pd(alpha);
+    int32_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_pd(dst + i,     _mm256_fmadd_pd(av, _mm256_loadu_pd(src + i),     _mm256_loadu_pd(dst + i)));
+        _mm256_storeu_pd(dst + i + 4, _mm256_fmadd_pd(av, _mm256_loadu_pd(src + i + 4), _mm256_loadu_pd(dst + i + 4)));
+    }
+    for (; i + 3 < n; i += 4) {
+        _mm256_storeu_pd(dst + i, _mm256_fmadd_pd(av, _mm256_loadu_pd(src + i), _mm256_loadu_pd(dst + i)));
+    }
+    for (; i < n; ++i) {
+        dst[i] += alpha * src[i];
+    }
+}
+
+KVC_NOINLINE static void fmadd_f32_to_f64_avx2(double * dst, const float * src, double alpha, int32_t n) {
+    __m256d av = _mm256_set1_pd(alpha);
+    int32_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256d v0 = _mm256_cvtps_pd(_mm_loadu_ps(src + i));
+        __m256d v1 = _mm256_cvtps_pd(_mm_loadu_ps(src + i + 4));
+        _mm256_storeu_pd(dst + i,     _mm256_fmadd_pd(av, v0, _mm256_loadu_pd(dst + i)));
+        _mm256_storeu_pd(dst + i + 4, _mm256_fmadd_pd(av, v1, _mm256_loadu_pd(dst + i + 4)));
+    }
+    for (; i + 3 < n; i += 4) {
+        __m256d v0 = _mm256_cvtps_pd(_mm_loadu_ps(src + i));
+        _mm256_storeu_pd(dst + i, _mm256_fmadd_pd(av, v0, _mm256_loadu_pd(dst + i)));
+    }
+    for (; i < n; ++i) {
+        dst[i] += alpha * (double) src[i];
+    }
+}
+#endif
+
+static inline void fmadd_f64(double * dst, const double * src, double alpha, int32_t n, bool avx2) {
+#if KVC_X86_SIMD
+    if (avx2) {
+        fmadd_f64_avx2(dst, src, alpha, n);
+        return;
+    }
+#else
+    (void) avx2;
+#endif
+    for (int32_t i = 0; i < n; ++i) {
+        dst[i] += alpha * src[i];
+    }
+}
+
+static inline void fmadd_f32_to_f64(double * dst, const float * src, double alpha, int32_t n, bool avx2) {
+#if KVC_X86_SIMD
+    if (avx2) {
+        fmadd_f32_to_f64_avx2(dst, src, alpha, n);
+        return;
+    }
+#else
+    (void) avx2;
+#endif
+    for (int32_t i = 0; i < n; ++i) {
+        dst[i] += alpha * (double) src[i];
+    }
+}
 
 void llama_kv_qref_recorder::clear() {
     for (auto & sq : seq_layers) {
@@ -215,6 +383,16 @@ llama_kv_cache * llama_kv_compact_find_cache(llama_context * ctx) {
         auto * iswa = hyb_iswa->get_mem_attn();
         return iswa ? iswa->get_base() : nullptr;
     }
+    if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(mem)) {
+        return dsa->get_mla();
+    }
+    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem)) {
+        auto * dsa = dsa_iswa->get_dsa();
+        return dsa ? dsa->get_mla() : nullptr;
+    }
+    if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(mem)) {
+        return msa->get_base();
+    }
     return nullptr;
 }
 
@@ -304,7 +482,7 @@ static void solve_nnls_cd(
     }
 }
 
-static bool solve_cholesky_multi(std::vector<double> & S, std::vector<double> & B, int32_t M, int32_t D) {
+static bool solve_cholesky_multi(std::vector<double> & S, std::vector<double> & B, int32_t M, int32_t D, bool avx2) {
     for (int32_t i = 0; i < M; ++i) {
         for (int32_t j = 0; j <= i; ++j) {
             double sum = S[(size_t) i * M + j];
@@ -329,11 +507,7 @@ static bool solve_cholesky_multi(std::vector<double> & S, std::vector<double> & 
         double * Bi = B.data() + (size_t) i * D;
         const double * Li = S.data() + (size_t) i * M;
         for (int32_t k = 0; k < i; ++k) {
-            const double lik = Li[k];
-            const double * Bk = B.data() + (size_t) k * D;
-            for (int32_t d = 0; d < D; ++d) {
-                Bi[d] -= lik * Bk[d];
-            }
+            fmadd_f64(Bi, B.data() + (size_t) k * D, -Li[k], D, avx2);
         }
         for (int32_t d = 0; d < D; ++d) {
             Bi[d] *= inv_diag;
@@ -344,11 +518,7 @@ static bool solve_cholesky_multi(std::vector<double> & S, std::vector<double> & 
         const double inv_diag = 1.0 / S[(size_t) i * M + i];
         double * Bi = B.data() + (size_t) i * D;
         for (int32_t k = i + 1; k < M; ++k) {
-            const double lki = S[(size_t) k * M + i];
-            const double * Bk = B.data() + (size_t) k * D;
-            for (int32_t d = 0; d < D; ++d) {
-                Bi[d] -= lki * Bk[d];
-            }
+            fmadd_f64(Bi, B.data() + (size_t) k * D, -S[(size_t) k * M + i], D, avx2);
         }
         for (int32_t d = 0; d < D; ++d) {
             Bi[d] *= inv_diag;
@@ -373,11 +543,6 @@ int32_t llama_kv_compact_run(
     if (!kv) {
         LLAMA_LOG_ERROR("%s: model has no full-attention KV cache\n", __func__);
         return -1;
-    }
-
-    if (kv->is_compact_k_eq_v()) {
-        LLAMA_LOG_ERROR("%s: compact K=V cache is active; set LLAMA_KV_COMPACT_DISABLE=1 to use Attention Matching KV compaction\n", __func__);
-        return -2;
     }
 
     if (!recorder || recorder->seq_layers.empty()) {
@@ -417,7 +582,23 @@ int32_t llama_kv_compact_run(
     const int32_t N        = (int32_t) seq_cells.size();
     const int32_t n_sink   = std::max<int32_t>(0, params.n_sink);
     const int32_t n_recent = std::max<int32_t>(0, params.n_recent);
-    const int32_t T        = N - n_sink - n_recent;
+    const bool    has_prot = params.protect_p0 >= 0 && params.protect_p1 > params.protect_p0;
+
+    std::vector<int32_t> mid_indices;
+    mid_indices.reserve(N);
+    int32_t n_prot_cells = 0;
+    for (int32_t k = 0; k < N; ++k) {
+        if (k < n_sink || k >= N - n_recent) {
+            continue;
+        }
+        if (has_prot && seq_cells[k].pos >= params.protect_p0 && seq_cells[k].pos < params.protect_p1) {
+            n_prot_cells++;
+            continue;
+        }
+        mid_indices.push_back(k);
+    }
+
+    const int32_t T = (int32_t) mid_indices.size();
     if (T <= std::max<int32_t>(2, params.min_keep)) {
         return 0;
     }
@@ -439,17 +620,31 @@ int32_t llama_kv_compact_run(
 
     std::vector<uint32_t> cells_keep(M_total);
     for (int32_t i = 0; i < M_total; ++i) {
-        cells_keep[i] = seq_cells[n_sink + i].cell_idx;
-    }
-
-    if (params.mode != 1) {
-        kv->ensure_kq_bias();
+        cells_keep[i] = seq_cells[mid_indices[i]].cell_idx;
     }
 
     const auto & hparams   = ctx->get_model().hparams;
     const auto   layer_ids = kv->get_layer_ids();
     const uint64_t kv_size = kv->get_size();
     const bool     v_trans = kv->get_v_trans();
+
+    bool any_k_only = kv->is_compact_k_eq_v();
+    for (uint32_t il_u : layer_ids) {
+        if (!kv->get_v_storage((int32_t) il_u)) {
+            any_k_only = true;
+            break;
+        }
+    }
+
+    int32_t eff_mode = params.mode;
+    if (eff_mode == 0 && any_k_only) {
+        LLAMA_LOG_WARN("%s: K and V share storage (compact K=V or MLA); falling back from mode=0 to mode=2 (AM-beta)\n", __func__);
+        eff_mode = 2;
+    }
+
+    if (eff_mode != 1) {
+        kv->ensure_kq_bias();
+    }
 
     const int64_t t0_us = ggml_time_us();
 
@@ -465,7 +660,7 @@ int32_t llama_kv_compact_run(
     uint32_t c_mid_min = cells.size();
     uint32_t c_mid_max = 0;
     for (int32_t j = 0; j < T; ++j) {
-        const uint32_t c = seq_cells[n_sink + j].cell_idx;
+        const uint32_t c = seq_cells[mid_indices[j]].cell_idx;
         c_mid_min = std::min(c_mid_min, c);
         c_mid_max = std::max(c_mid_max, c);
     }
@@ -476,13 +671,15 @@ int32_t llama_kv_compact_run(
         const llama_kv_qref_layer * qrec = nullptr;
         ggml_tensor * k_tensor = nullptr;
         ggml_tensor * v_tensor = nullptr;
-        int32_t n_head = 0, n_head_kv = 0, gqa = 0, d_k = 0, d_v = 0;
+        bool    k_only = false;
+        int32_t n_head = 0, n_head_kv = 0, gqa = 0, d_k = 0, d_v = 0, k_head_elems = 0;
         int64_t n_embd_k_gqa = 0, n_embd_v_gqa = 0;
         size_t k_row_bytes = 0, k_head_bytes = 0, v_row_bytes = 0, v_head_bytes = 0;
         size_t k_base_off = 0, v_base_off = 0;
         std::vector<uint8_t> k_buf; // covers [c_min .. c_max]
         std::vector<uint8_t> v_buf; // covers [c_mid_min .. c_mid_max] (or full stream if v_trans)
-        std::vector<std::vector<float>> beta_out; // [n_head_kv][M_total]
+        std::vector<std::vector<float>>   beta_out; // [n_head_kv][M_total]
+        std::vector<std::vector<int32_t>> sel_out;  // [n_head_kv][M_total] (used for side indexer sync)
     };
 
     std::vector<layer_work> lworks(layer_ids.size());
@@ -503,47 +700,58 @@ int32_t llama_kv_compact_run(
         lw.qrec     = &qit->second;
         lw.k_tensor = kv->get_k_storage(lw.il);
         lw.v_tensor = kv->get_v_storage(lw.il);
-        if (!lw.k_tensor || !lw.v_tensor) {
-            LLAMA_LOG_ERROR("%s: missing K or V storage for layer %d\n", __func__, lw.il);
+        lw.k_only   = (lw.v_tensor == nullptr);
+        if (!lw.k_tensor) {
+            LLAMA_LOG_ERROR("%s: missing K storage for layer %d\n", __func__, lw.il);
             return -6;
         }
 
-        lw.n_head       = (int32_t) hparams.n_head(lw.il);
+        lw.n_head       = lw.qrec->n_head;
         lw.n_head_kv    = (int32_t) hparams.n_head_kv(lw.il);
-        lw.gqa          = lw.n_head / lw.n_head_kv;
-        lw.d_k          = (int32_t) hparams.n_embd_head_k(lw.il);
-        lw.d_v          = (int32_t) hparams.n_embd_head_v(lw.il);
+        lw.gqa          = lw.n_head / std::max(1, lw.n_head_kv);
+        lw.d_k          = lw.qrec->d_k;
+        lw.d_v          = lw.k_only ? 0 : (int32_t) hparams.n_embd_head_v(lw.il);
         lw.n_embd_k_gqa = lw.k_tensor->ne[0];
-        lw.n_embd_v_gqa = lw.v_tensor->ne[0];
+        lw.n_embd_v_gqa = lw.k_only ? 0 : lw.v_tensor->ne[0];
+        lw.k_head_elems = (int32_t) (lw.n_embd_k_gqa / std::max(1, lw.n_head_kv));
+        if (lw.d_k <= 0 || lw.d_k > lw.k_head_elems) {
+            LLAMA_LOG_ERROR("%s: mismatched K head dims for layer %d (q_dk=%d, k_head_elems=%d)\n",
+                    __func__, lw.il, lw.d_k, lw.k_head_elems);
+            return -6;
+        }
 
         lw.k_row_bytes  = ggml_row_size(lw.k_tensor->type, lw.n_embd_k_gqa);
-        lw.k_head_bytes = ggml_row_size(lw.k_tensor->type, lw.d_k);
-        lw.v_row_bytes  = v_trans ? 0 : ggml_row_size(lw.v_tensor->type, lw.n_embd_v_gqa);
-        lw.v_head_bytes = v_trans ? 0 : ggml_row_size(lw.v_tensor->type, lw.d_v);
+        lw.k_head_bytes = ggml_row_size(lw.k_tensor->type, lw.k_head_elems);
+        lw.v_row_bytes  = (lw.k_only || v_trans) ? 0 : ggml_row_size(lw.v_tensor->type, lw.n_embd_v_gqa);
+        lw.v_head_bytes = (lw.k_only || v_trans) ? 0 : ggml_row_size(lw.v_tensor->type, lw.d_v);
 
         lw.k_base_off = (size_t) (strm * kv_size + c_min) * lw.k_row_bytes;
         lw.k_buf.resize((size_t) c_span * lw.k_row_bytes);
         ggml_backend_tensor_get(lw.k_tensor, lw.k_buf.data(), lw.k_base_off, lw.k_buf.size());
 
-        if (!v_trans) {
-            lw.v_base_off = (size_t) (strm * kv_size + c_mid_min) * lw.v_row_bytes;
-            lw.v_buf.resize((size_t) c_mid_span * lw.v_row_bytes);
-            ggml_backend_tensor_get(lw.v_tensor, lw.v_buf.data(), lw.v_base_off, lw.v_buf.size());
-        } else {
-            const size_t v_strm_bytes = ggml_row_size(lw.v_tensor->type, kv_size * lw.n_embd_v_gqa);
-            lw.v_base_off = (size_t) strm * v_strm_bytes;
-            lw.v_buf.resize(v_strm_bytes);
-            ggml_backend_tensor_get(lw.v_tensor, lw.v_buf.data(), lw.v_base_off, lw.v_buf.size());
+        if (!lw.k_only) {
+            if (!v_trans) {
+                lw.v_base_off = (size_t) (strm * kv_size + c_mid_min) * lw.v_row_bytes;
+                lw.v_buf.resize((size_t) c_mid_span * lw.v_row_bytes);
+                ggml_backend_tensor_get(lw.v_tensor, lw.v_buf.data(), lw.v_base_off, lw.v_buf.size());
+            } else {
+                const size_t v_strm_bytes = ggml_row_size(lw.v_tensor->type, kv_size * lw.n_embd_v_gqa);
+                lw.v_base_off = (size_t) strm * v_strm_bytes;
+                lw.v_buf.resize(v_strm_bytes);
+                ggml_backend_tensor_get(lw.v_tensor, lw.v_buf.data(), lw.v_base_off, lw.v_buf.size());
+            }
         }
 
         lw.beta_out.assign(lw.n_head_kv, std::vector<float>(M_total, 0.0f));
+        lw.sel_out.assign(lw.n_head_kv, std::vector<int32_t>(M_total, 0));
         for (int32_t h_kv = 0; h_kv < lw.n_head_kv; ++h_kv) {
             jobs.push_back({ li, h_kv });
         }
     }
 
-    const llama_pos pos_mid_first = seq_cells[n_sink].pos;
-    const llama_pos pos_mid_last  = seq_cells[n_sink + T - 1].pos;
+    const llama_pos pos_mid_first = seq_cells[mid_indices[0]].pos;
+    const llama_pos pos_mid_last  = seq_cells[mid_indices[T - 1]].pos;
+    const bool      use_avx2      = kvc_has_avx2_fma();
 
     std::atomic<size_t> next_job{0};
     const int32_t n_workers = std::max<int32_t>(1, std::min<int32_t>((int32_t) jobs.size(), std::max<int32_t>(1, ctx->n_threads())));
@@ -622,20 +830,23 @@ int32_t llama_kv_compact_run(
                 }
             }
 
-            std::vector<float> V_mid((size_t) T * d_v);
-            for (int32_t j = 0; j < T; ++j) {
-                const uint32_t c = seq_cells[n_sink + j].cell_idx;
-                if (!v_trans) {
-                    const uint32_t rel = c - c_mid_min;
-                    dequant_vec(lw.v_tensor->type, lw.v_buf.data() + (size_t) rel * lw.v_row_bytes + (size_t) h_kv * lw.v_head_bytes,
-                                V_mid.data() + (size_t) j * d_v, d_v);
-                } else {
-                    const size_t elem_sz = ggml_type_size(lw.v_tensor->type);
-                    for (int32_t d = 0; d < d_v; ++d) {
-                        const size_t pos_el = (size_t) (h_kv * d_v + d) * kv_size + c;
-                        float val = 0.0f;
-                        dequant_vec(lw.v_tensor->type, lw.v_buf.data() + pos_el * elem_sz, &val, 1);
-                        V_mid[(size_t) j * d_v + d] = val;
+            std::vector<float> V_mid;
+            if (!lw.k_only && eff_mode == 0) {
+                V_mid.resize((size_t) T * d_v);
+                for (int32_t j = 0; j < T; ++j) {
+                    const uint32_t c = seq_cells[mid_indices[j]].cell_idx;
+                    if (!v_trans) {
+                        const uint32_t rel = c - c_mid_min;
+                        dequant_vec(lw.v_tensor->type, lw.v_buf.data() + (size_t) rel * lw.v_row_bytes + (size_t) h_kv * lw.v_head_bytes,
+                                    V_mid.data() + (size_t) j * d_v, d_v);
+                    } else {
+                        const size_t elem_sz = ggml_type_size(lw.v_tensor->type);
+                        for (int32_t d = 0; d < d_v; ++d) {
+                            const size_t pos_el = (size_t) (h_kv * d_v + d) * kv_size + c;
+                            float val = 0.0f;
+                            dequant_vec(lw.v_tensor->type, lw.v_buf.data() + pos_el * elem_sz, &val, 1);
+                            V_mid[(size_t) j * d_v + d] = val;
+                        }
                     }
                 }
             }
@@ -667,7 +878,7 @@ int32_t llama_kv_compact_run(
 
                 // Count long-range visible middle keys in [0, T)
                 int32_t vis_m = 0;
-                while (vis_m < T && seq_cells[n_sink + vis_m].pos <= vis_cut) {
+                while (vis_m < T && seq_cells[mid_indices[vis_m]].pos <= vis_cut) {
                     vis_m++;
                 }
                 if (vis_m == 0) {
@@ -676,15 +887,54 @@ int32_t llama_kv_compact_run(
 
                 const float * qq = Q.data() + (size_t) q * d_k;
                 double ml = -1e30;
-                for (int32_t k = 0; k < vis_all; ++k) {
-                    float logit = dot_f32(qq, K_all.data() + (size_t) k * d_k, d_k) * scale;
-                    if (softcap > 0.0f) {
-                        logit = softcap * std::tanh(logit / softcap);
+                int32_t k = 0;
+#if KVC_X86_SIMD
+                if (use_avx2) {
+                    for (; k + 3 < vis_all; k += 4) {
+                        float d0, d1, d2, d3;
+                        dot4_f32_avx2(qq,
+                                K_all.data() + (size_t) (k + 0) * d_k,
+                                K_all.data() + (size_t) (k + 1) * d_k,
+                                K_all.data() + (size_t) (k + 2) * d_k,
+                                K_all.data() + (size_t) (k + 3) * d_k,
+                                d_k, d0, d1, d2, d3);
+                        float ds[4] = { d0, d1, d2, d3 };
+                        for (int t = 0; t < 4; ++t) {
+                            float logit = ds[t] * scale;
+                            if (softcap > 0.0f) {
+                                logit = softcap * std::tanh(logit / softcap);
+                            }
+                            logit += beta_all[k + t];
+                            logits_tmp[k + t] = logit;
+                            if ((double) logit > ml) {
+                                ml = (double) logit;
+                            }
+                        }
                     }
-                    logit += beta_all[k];
-                    logits_tmp[k] = logit;
-                    if ((double) logit > ml) {
-                        ml = (double) logit;
+                    for (; k < vis_all; ++k) {
+                        float logit = dot_f32_avx2(qq, K_all.data() + (size_t) k * d_k, d_k) * scale;
+                        if (softcap > 0.0f) {
+                            logit = softcap * std::tanh(logit / softcap);
+                        }
+                        logit += beta_all[k];
+                        logits_tmp[k] = logit;
+                        if ((double) logit > ml) {
+                            ml = (double) logit;
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (; k < vis_all; ++k) {
+                        float logit = dot_f32(qq, K_all.data() + (size_t) k * d_k, d_k) * scale;
+                        if (softcap > 0.0f) {
+                            logit = softcap * std::tanh(logit / softcap);
+                        }
+                        logit += beta_all[k];
+                        logits_tmp[k] = logit;
+                        if ((double) logit > ml) {
+                            ml = (double) logit;
+                        }
                     }
                 }
 
@@ -697,7 +947,7 @@ int32_t llama_kv_compact_run(
                 float * prow = P_mid.data() + (size_t) q * T;
                 double alpha_q = 0.0;
                 for (int32_t j = 0; j < vis_m; ++j) {
-                    const double p = std::exp((double) logits_tmp[n_sink + j] - ml) * inv_z;
+                    const double p = std::exp((double) logits_tmp[mid_indices[j]] - ml) * inv_z;
                     prow[j] = (float) p;
                     alpha_q += p;
                     if (p > score_max[j]) {
@@ -721,19 +971,24 @@ int32_t llama_kv_compact_run(
             });
             std::vector<int32_t> sel(order.begin(), order.begin() + M_total);
             std::sort(sel.begin(), sel.end());
+            lw.sel_out[h_kv] = sel;
 
-            std::vector<float> K_sel((size_t) M_total * d_k);
-            std::vector<float> V_new((size_t) M_total * d_v);
+            std::vector<float> V_new;
+            if (!lw.k_only && eff_mode == 0) {
+                V_new.resize((size_t) M_total * d_v);
+            }
             std::vector<float> beta_new(M_total, 0.0f);
             for (int32_t i = 0; i < M_total; ++i) {
                 const int32_t sj = sel[i];
-                std::memcpy(K_sel.data() + (size_t) i * d_k, K_all.data() + (size_t) (n_sink + sj) * d_k, (size_t) d_k * sizeof(float));
-                std::memcpy(V_new.data() + (size_t) i * d_v, V_mid.data() + (size_t) sj * d_v, (size_t) d_v * sizeof(float));
-                beta_new[i] = (params.mode != 1) ? beta_all[n_sink + sj] : 0.0f;
+                const int32_t kj = mid_indices[sj];
+                if (!lw.k_only && eff_mode == 0) {
+                    std::memcpy(V_new.data() + (size_t) i * d_v, V_mid.data() + (size_t) sj * d_v, (size_t) d_v * sizeof(float));
+                }
+                beta_new[i] = (eff_mode != 1) ? beta_all[kj] : 0.0f;
             }
 
             // Steps 3 & 4: Solve in blocks of <= max_blk selected keys with exact partition of [0, T)
-            if (params.mode == 0 || params.mode == 2) {
+            if (eff_mode == 0 || eff_mode == 2) {
                 const int32_t n_blk = (M_total + max_blk - 1) / max_blk;
 
                 for (int32_t bi = 0; bi < n_blk; ++bi) {
@@ -778,9 +1033,7 @@ int32_t llama_kv_compact_run(
                             }
                             b[i] += aqi * ab;
                             double * Gi = G.data() + (size_t) i * M_b;
-                            for (int32_t j = i; j < M_b; ++j) {
-                                Gi[j] += aqi * arow[j];
-                            }
+                            fmadd_f64(Gi + i, arow + i, aqi, M_b - i, use_avx2);
                         }
                     }
 
@@ -810,14 +1063,14 @@ int32_t llama_kv_compact_run(
 
                     std::vector<double> w_eff(M_b, 1.0);
                     for (int32_t i = 0; i < M_b; ++i) {
-                        const float b_old  = beta_all[n_sink + sel[m0 + i]];
+                        const float b_old  = beta_all[mid_indices[sel[m0 + i]]];
                         const double b_tot = std::clamp((double) b_old + std::log(w[i]), -6.0, 6.0);
                         beta_new[m0 + i]   = (float) b_tot;
                         w_eff[i]           = std::exp(b_tot - (double) b_old);
                     }
 
                     // Step 4: Weighted Ridge LS for V' (constant-V invariant, weighted by true alpha_b^2)
-                    if (params.mode == 0) {
+                    if (eff_mode == 0 && !lw.k_only) {
                         std::vector<double> S((size_t) M_b * M_b, 0.0);
                         std::vector<double> RHS((size_t) M_b * d_v, 0.0);
                         std::vector<double> crow(M_b, 0.0);
@@ -851,10 +1104,7 @@ int32_t llama_kv_compact_run(
                                 if (p <= 1e-8) {
                                     continue;
                                 }
-                                const float * vv = V_mid.data() + (size_t) j * d_v;
-                                for (int32_t d = 0; d < d_v; ++d) {
-                                    rrow[d] += p * (double) vv[d];
-                                }
+                                fmadd_f32_to_f64(rrow.data(), V_mid.data() + (size_t) j * d_v, p, d_v, use_avx2);
                             }
 
                             for (int32_t i = 0; i < M_b; ++i) {
@@ -862,24 +1112,16 @@ int32_t llama_kv_compact_run(
                                 if (cqi <= 1e-12) {
                                     continue;
                                 }
-                                const float * vs = V_new.data() + (size_t) (m0 + i) * d_v;
-                                for (int32_t d = 0; d < d_v; ++d) {
-                                    rrow[d] -= cqi * (double) vs[d];
-                                }
+                                fmadd_f32_to_f64(rrow.data(), V_new.data() + (size_t) (m0 + i) * d_v, -cqi, d_v, use_avx2);
                                 double * Si = S.data() + (size_t) i * M_b;
-                                for (int32_t j = i; j < M_b; ++j) {
-                                    Si[j] += cqi * crow[j];
-                                }
+                                fmadd_f64(Si + i, crow.data() + i, cqi, M_b - i, use_avx2);
                             }
                             for (int32_t i = 0; i < M_b; ++i) {
                                 const double cqi = crow[i];
                                 if (cqi <= 1e-12) {
                                     continue;
                                 }
-                                double * rhsi = RHS.data() + (size_t) i * d_v;
-                                for (int32_t d = 0; d < d_v; ++d) {
-                                    rhsi[d] += cqi * rrow[d];
-                                }
+                                fmadd_f64(RHS.data() + (size_t) i * d_v, rrow.data(), cqi, d_v, use_avx2);
                             }
                         }
 
@@ -897,7 +1139,7 @@ int32_t llama_kv_compact_run(
                             }
                         }
 
-                        if (solve_cholesky_multi(S, RHS, M_b, d_v)) {
+                        if (solve_cholesky_multi(S, RHS, M_b, d_v, use_avx2)) {
                             for (int32_t i = 0; i < M_b; ++i) {
                                 float * vd = V_new.data() + (size_t) (m0 + i) * d_v;
                                 const double * dv = RHS.data() + (size_t) i * d_v;
@@ -910,23 +1152,75 @@ int32_t llama_kv_compact_run(
                 }
             }
 
+            // Gather surviving raw K bytes first so aliasing cells_keep never overwrites an unread source.
+            // Raw copy avoids re-quantization loss and moves K+V together for compact K=V and MLA caches.
+            std::vector<uint8_t> k_sel_raw((size_t) M_total * lw.k_head_bytes);
+            for (int32_t i = 0; i < M_total; ++i) {
+                const uint32_t src_cell = seq_cells[mid_indices[sel[i]]].cell_idx;
+                const uint32_t rel_src  = src_cell - c_min;
+                std::memcpy(k_sel_raw.data() + (size_t) i * lw.k_head_bytes,
+                            lw.k_buf.data() + (size_t) rel_src * lw.k_row_bytes + (size_t) h_kv * lw.k_head_bytes,
+                            lw.k_head_bytes);
+            }
+
+            std::vector<uint8_t> v_sel_raw;
+            if (!lw.k_only && eff_mode != 0) {
+                if (!v_trans) {
+                    v_sel_raw.resize((size_t) M_total * lw.v_head_bytes);
+                    for (int32_t i = 0; i < M_total; ++i) {
+                        const uint32_t src_cell = seq_cells[mid_indices[sel[i]]].cell_idx;
+                        const uint32_t rel_src  = src_cell - c_mid_min;
+                        std::memcpy(v_sel_raw.data() + (size_t) i * lw.v_head_bytes,
+                                    lw.v_buf.data() + (size_t) rel_src * lw.v_row_bytes + (size_t) h_kv * lw.v_head_bytes,
+                                    lw.v_head_bytes);
+                    }
+                } else {
+                    const size_t elem_sz = ggml_type_size(lw.v_tensor->type);
+                    v_sel_raw.resize((size_t) M_total * d_v * elem_sz);
+                    for (int32_t i = 0; i < M_total; ++i) {
+                        const uint32_t src_cell = seq_cells[mid_indices[sel[i]]].cell_idx;
+                        for (int32_t d = 0; d < d_v; ++d) {
+                            const size_t pos_el = (size_t) (h_kv * d_v + d) * kv_size + src_cell;
+                            std::memcpy(v_sel_raw.data() + ((size_t) i * d_v + d) * elem_sz,
+                                        lw.v_buf.data() + pos_el * elem_sz,
+                                        elem_sz);
+                        }
+                    }
+                }
+            }
+
             // Write this KV head's disjoint slice into lw.k_buf / lw.v_buf
             double b_sum = 0.0;
             double b_max = 0.0;
             for (int32_t i = 0; i < M_total; ++i) {
                 const uint32_t dst_cell = cells_keep[i];
                 const uint32_t rel_k    = dst_cell - c_min;
-                quant_vec(lw.k_tensor->type, K_sel.data() + (size_t) i * d_k,
-                          lw.k_buf.data() + (size_t) rel_k * lw.k_row_bytes + (size_t) h_kv * lw.k_head_bytes, d_k);
-                if (!v_trans) {
-                    const uint32_t rel_v = dst_cell - c_mid_min;
-                    quant_vec(lw.v_tensor->type, V_new.data() + (size_t) i * d_v,
-                              lw.v_buf.data() + (size_t) rel_v * lw.v_row_bytes + (size_t) h_kv * lw.v_head_bytes, d_v);
-                } else {
-                    const size_t elem_sz = ggml_type_size(lw.v_tensor->type);
-                    for (int32_t d = 0; d < d_v; ++d) {
-                        const size_t pos_el = (size_t) (h_kv * d_v + d) * kv_size + dst_cell;
-                        quant_vec(lw.v_tensor->type, &V_new[(size_t) i * d_v + d], lw.v_buf.data() + pos_el * elem_sz, 1);
+                std::memcpy(lw.k_buf.data() + (size_t) rel_k * lw.k_row_bytes + (size_t) h_kv * lw.k_head_bytes,
+                            k_sel_raw.data() + (size_t) i * lw.k_head_bytes,
+                            lw.k_head_bytes);
+                if (!lw.k_only) {
+                    if (!v_trans) {
+                        const uint32_t rel_v = dst_cell - c_mid_min;
+                        if (eff_mode == 0) {
+                            quant_vec(lw.v_tensor->type, V_new.data() + (size_t) i * d_v,
+                                      lw.v_buf.data() + (size_t) rel_v * lw.v_row_bytes + (size_t) h_kv * lw.v_head_bytes, d_v);
+                        } else {
+                            std::memcpy(lw.v_buf.data() + (size_t) rel_v * lw.v_row_bytes + (size_t) h_kv * lw.v_head_bytes,
+                                        v_sel_raw.data() + (size_t) i * lw.v_head_bytes,
+                                        lw.v_head_bytes);
+                        }
+                    } else {
+                        const size_t elem_sz = ggml_type_size(lw.v_tensor->type);
+                        for (int32_t d = 0; d < d_v; ++d) {
+                            const size_t pos_el = (size_t) (h_kv * d_v + d) * kv_size + dst_cell;
+                            if (eff_mode == 0) {
+                                quant_vec(lw.v_tensor->type, &V_new[(size_t) i * d_v + d], lw.v_buf.data() + pos_el * elem_sz, 1);
+                            } else {
+                                std::memcpy(lw.v_buf.data() + pos_el * elem_sz,
+                                            v_sel_raw.data() + ((size_t) i * d_v + d) * elem_sz,
+                                            elem_sz);
+                            }
+                        }
                     }
                 }
                 lw.beta_out[h_kv][i] = beta_new[i];
@@ -956,8 +1250,10 @@ int32_t llama_kv_compact_run(
         const size_t k_mid_off   = (size_t) (c_mid_min - c_min) * lw.k_row_bytes;
         const size_t k_mid_bytes = (size_t) c_mid_span * lw.k_row_bytes;
         ggml_backend_tensor_set(lw.k_tensor, lw.k_buf.data() + k_mid_off, lw.k_base_off + k_mid_off, k_mid_bytes);
-        ggml_backend_tensor_set(lw.v_tensor, lw.v_buf.data(), lw.v_base_off, lw.v_buf.size());
-        if (params.mode != 1) {
+        if (!lw.k_only) {
+            ggml_backend_tensor_set(lw.v_tensor, lw.v_buf.data(), lw.v_base_off, lw.v_buf.size());
+        }
+        if (eff_mode != 1) {
             for (int32_t i = 0; i < M_total; ++i) {
                 const uint32_t dst_cell = cells_keep[i];
                 for (int32_t h_kv = 0; h_kv < lw.n_head_kv; ++h_kv) {
@@ -978,7 +1274,7 @@ int32_t llama_kv_compact_run(
     int32_t n_freed = 0;
     uint32_t new_head = cells.size();
     for (int32_t j = M_total; j < T; ++j) {
-        const uint32_t c = seq_cells[n_sink + j].cell_idx;
+        const uint32_t c = seq_cells[mid_indices[j]].cell_idx;
         cells.rm(c);
         if (kv->has_any_kq_bias()) {
             kv->zero_cell_kq_bias(strm, c);
@@ -992,6 +1288,106 @@ int32_t llama_kv_compact_run(
     auto & head = kv->get_head_mut(seq_id);
     if (new_head < head) {
         head = new_head;
+    }
+
+    // Sync side indexer caches (hybrid-idx QSA, DSA lightning indexer, MSA indexer) cell-for-cell with main KV cache
+    auto sync_side_idx_cache = [&](llama_kv_cache * kv_idx, bool has_kpool, bool update_keys) {
+        if (!kv_idx) {
+            return;
+        }
+        if (update_keys) {
+            const uint64_t idx_kv_size = kv_idx->get_size();
+            const uint32_t idx_strm    = kv_idx->get_stream(seq_id);
+            const uint32_t idx_dim     = hparams.indexer_head_size;
+
+            std::unordered_map<int32_t, size_t> il_to_lw;
+            for (size_t li = 0; li < lworks.size(); ++li) {
+                il_to_lw[lworks[li].il] = li;
+            }
+
+            for (uint32_t il_u : kv_idx->get_layer_ids()) {
+                const int32_t il = (int32_t) il_u;
+                const auto it = il_to_lw.find(il);
+                ggml_tensor * idx_k = kv_idx->get_k_storage(il);
+                if (it == il_to_lw.end() || !idx_k) {
+                    continue;
+                }
+                const auto & lw = lworks[it->second];
+                const int64_t idx_ne0   = idx_k->ne[0];
+                const int64_t n_raw     = (has_kpool && idx_ne0 > (int64_t) idx_dim) ? (idx_ne0 - (int64_t) idx_dim) : idx_ne0;
+                const size_t  idx_row_b = ggml_row_size(idx_k->type, idx_ne0);
+                const size_t  idx_base  = (size_t) (idx_strm * idx_kv_size + c_mid_min) * idx_row_b;
+
+                std::vector<uint8_t> idx_buf((size_t) c_mid_span * idx_row_b);
+                ggml_backend_tensor_get(idx_k, idx_buf.data(), idx_base, idx_buf.size());
+
+                if (lw.n_head_kv == 1 && !has_kpool) {
+                    // Single KV head (MLA/DSA): copy exact surviving raw indexer rows with zero re-quantization
+                    std::vector<uint8_t> sel_rows((size_t) M_total * idx_row_b);
+                    for (int32_t i = 0; i < M_total; ++i) {
+                        const uint32_t rel = seq_cells[mid_indices[lw.sel_out[0][i]]].cell_idx - c_mid_min;
+                        std::memcpy(sel_rows.data() + (size_t) i * idx_row_b,
+                                    idx_buf.data() + (size_t) rel * idx_row_b,
+                                    idx_row_b);
+                    }
+                    for (int32_t i = 0; i < M_total; ++i) {
+                        const uint32_t rel = cells_keep[i] - c_mid_min;
+                        std::memcpy(idx_buf.data() + (size_t) rel * idx_row_b,
+                                    sel_rows.data() + (size_t) i * idx_row_b,
+                                    idx_row_b);
+                    }
+                } else {
+                    std::vector<float> idx_all((size_t) T * idx_ne0);
+                    for (int32_t j = 0; j < T; ++j) {
+                        const uint32_t rel = seq_cells[mid_indices[j]].cell_idx - c_mid_min;
+                        dequant_vec(idx_k->type, idx_buf.data() + (size_t) rel * idx_row_b, idx_all.data() + (size_t) j * idx_ne0, idx_ne0);
+                    }
+
+                    std::vector<float> row_avg((size_t) idx_ne0, 0.0f);
+                    const float inv_h = 1.0f / (float) std::max(1, lw.n_head_kv);
+                    for (int32_t i = 0; i < M_total; ++i) {
+                        std::fill(row_avg.begin(), row_avg.end(), 0.0f);
+                        for (int32_t h_kv = 0; h_kv < lw.n_head_kv; ++h_kv) {
+                            const int32_t sj = lw.sel_out[h_kv][i];
+                            const float * src_r = idx_all.data() + (size_t) sj * idx_ne0;
+                            for (int64_t d = 0; d < n_raw; ++d) {
+                                row_avg[(size_t) d] += src_r[d] * inv_h;
+                            }
+                        }
+                        const uint32_t rel = cells_keep[i] - c_mid_min;
+                        quant_vec(idx_k->type, row_avg.data(), idx_buf.data() + (size_t) rel * idx_row_b, idx_ne0);
+                    }
+                }
+                ggml_backend_tensor_set(idx_k, idx_buf.data(), idx_base, idx_buf.size());
+            }
+        }
+
+        auto & idx_cells = kv_idx->get_cells_mut(seq_id);
+        if (idx_cells.seq_has_mm(seq_id)) {
+            for (int32_t i = 0; i < M_total; ++i) {
+                idx_cells.mm_set(cells_keep[i], 0);
+            }
+        }
+        for (int32_t j = M_total; j < T; ++j) {
+            idx_cells.rm(seq_cells[mid_indices[j]].cell_idx);
+        }
+        auto & idx_head = kv_idx->get_head_mut(seq_id);
+        if (new_head < idx_head) {
+            idx_head = new_head;
+        }
+    };
+
+    if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(ctx->get_memory())) {
+        sync_side_idx_cache(hyb_idx->get_mem_idx(), hyb_idx->get_kpool() > 0, true);
+        hyb_idx->mem_idx_mark_stale(seq_id);
+    } else if (auto * dsa = dynamic_cast<llama_kv_cache_dsa *>(ctx->get_memory())) {
+        sync_side_idx_cache(dsa->get_lid(), false, true);
+    } else if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(ctx->get_memory())) {
+        if (auto * dsa_inner = dsa_iswa->get_dsa()) {
+            sync_side_idx_cache(dsa_inner->get_lid(), false, true);
+        }
+    } else if (auto * msa = dynamic_cast<llama_kv_cache_msa *>(ctx->get_memory())) {
+        sync_side_idx_cache(msa->get_idx(), false, false);
     }
 
     if (kv->has_any_kq_bias()) {
@@ -1009,9 +1405,9 @@ int32_t llama_kv_compact_run(
     const double mean_abs_b = jobs.empty() ? 0.0 : total_b_sum / (double) (jobs.size() * (size_t) M_total);
 
     const double elapsed_ms = (ggml_time_us() - t0_us) / 1000.0;
-    LLAMA_LOG_INFO("%s: seq %d mode=%d compacted middle %d -> %d (total %d -> %d, freed %d cells) across %zu layers (%d threads) in %.1f ms (mean|beta|=%.3f max|beta|=%.3f)\n",
-            __func__, seq_id, params.mode, T, M_total, N, N - n_freed, n_freed, layer_ids.size(),
-            n_workers, elapsed_ms, mean_abs_b, total_b_max);
+    LLAMA_LOG_INFO("%s: seq %d mode=%d compacted middle %d -> %d (total %d -> %d, freed %d, prot %d%s) across %zu layers (%d threads) in %.1f ms (mean|beta|=%.3f max|beta|=%.3f)\n",
+            __func__, seq_id, eff_mode, T, M_total, N, N - n_freed, n_freed, n_prot_cells,
+            any_k_only ? ", k_only" : "", layer_ids.size(), n_workers, elapsed_ms, mean_abs_b, total_b_max);
 
     return n_freed;
 }

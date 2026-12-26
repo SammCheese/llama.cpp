@@ -544,8 +544,12 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                             k->nb[1], k->nb[2], k->nb[3], 0);
                     ggml_tensor * mask = build_top_k_mask(inp_attn_dsa->self_attn_mask_mla.raw, top_k, il);
                     mask = ggml_concat(ctx0, mask, swa->self_attn_mask.raw, 0);
+                    ggml_tensor * kv_bias = inp_attn_dsa->mctx->get_mla()->get_kq_bias(ctx0, il);
+                    if (kv_bias) {
+                        kv_bias = ggml_pad(ctx0, kv_bias, swa->self_attn_mask.raw->ne[0], 0, 0, 0);
+                    }
                     cur = build_attn_mha(Qcur, k, v, mask, nullptr, nullptr, nullptr, nullptr,
-                            model.layers[il].wv_b, 0, kq_scale, il);
+                            model.layers[il].wv_b, 0, kq_scale, il, nullptr, nullptr, kv_bias);
                     cur = build_lora_mm(model.layers[il].wo, cur);
                 } else {
                     cur = build_attn(inp_attn_dsa,

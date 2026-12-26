@@ -468,7 +468,8 @@ extern "C" {
         bool dense_borrow;           // cache extra CPU dense FFN layers in spare/borrowed VRAM during decode, releasing for large prefills
         bool vision_swa_pin;         // keep multimodal KV cells visible in SWA layers beyond the sliding window
         bool adhd_no_kv_fog;         // disable KV attention working-memory fog in ADHD mode (used by adhd_safe)
-        bool kv_compact;             // prepare KV cache for Attention Matching compaction (disables compact K=V on unpermuted models)
+        bool    kv_compact;          // prepare KV cache for Attention Matching compaction
+        int32_t kv_compact_mode;     // compaction mode hint for KV allocation: 0 = AM-full (separate K/V), 1 = evict-only, 2 = AM-beta (keeps compact K=V)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -885,8 +886,10 @@ extern "C" {
         int32_t n_qref;          // max reference queries used per layer (default: 256)
         float   ridge_beta;      // NNLS regularization toward uniform mass weight (default: 1e-4)
         float   ridge_v;         // ridge regularization toward V_sel in value solve (default: 1e-3)
-        int32_t mode;            // 0 = full attention matching, 1 = eviction only, 2 = K_sel + NNLS beta only
-        bool    recompact_beta;  // include existing cell beta when re-compacting (default: true)
+        int32_t   mode;            // 0 = full attention matching, 1 = eviction only, 2 = K_sel + NNLS beta only
+        bool      recompact_beta;  // include existing cell beta when re-compacting (default: true)
+        llama_pos protect_p0;      // optional protected position range start (inclusive, < 0 = disabled)
+        llama_pos protect_p1;      // optional protected position range end (exclusive, <= protect_p0 = disabled)
     };
 
     LLAMA_API struct llama_kv_compact_params llama_kv_compact_default_params(void);

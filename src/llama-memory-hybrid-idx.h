@@ -120,6 +120,11 @@ public:
 
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+    void mem_idx_mark_stale(llama_seq_id seq_id) {
+        if (mem_idx) {
+            mem_idx_stale_set(seq_id, 0);
+        }
+    }
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step

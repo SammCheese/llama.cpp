@@ -99,6 +99,7 @@ struct llama_cparams {
     float    vision_vcd_beta;
     float    ffn_sparse_energy;
     bool     kv_compact;
+    int32_t  kv_compact_mode;
 
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 

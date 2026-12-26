@@ -887,7 +887,7 @@ public:
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
-        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask || cparams.kv_compact) {
             return 0;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
@@ -1311,7 +1311,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il,
+                             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il),
+                             cparams.training ? nullptr : mctx_cur->get_kq_bias(ctx0, il));
     }
     cb(cur, "kqv_out", il);
 

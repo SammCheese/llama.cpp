@@ -2527,6 +2527,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.vision_vcd_beta        = params.vision_vcd_beta;
     cparams.ffn_sparse_energy      = params.ffn_sparse_energy;
     cparams.kv_compact             = params.kv_compact;
+    cparams.kv_compact_mode        = params.kv_compact_mode;
 
     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
 

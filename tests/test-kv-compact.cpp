@@ -278,6 +278,9 @@ int main(int argc, char ** argv) {
     if (!common_params_parse((int) llama_argv.size(), llama_argv.data(), params, LLAMA_EXAMPLE_COMPLETION)) {
         return 1;
     }
+    params.kv_compact = true;
+    const bool wants_am_full = std::find(modes.begin(), modes.end(), 0) != modes.end();
+    params.kv_compact_mode = wants_am_full ? 0 : (modes.empty() ? 2 : modes[0]);
 
     common_init();
     llama_backend_init();

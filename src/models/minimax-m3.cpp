@@ -261,7 +261,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
     // interleaves slots and would silently break block anchoring so it falls back to dense.
     const bool fa_on       = cparams.flash_attn;
     const bool streams_ok  = cparams.n_seq_max == 1 || !cparams.kv_unified;
-    const bool msa_enabled = fa_on && streams_ok;
+    const bool msa_enabled = fa_on && streams_ok && !cparams.kv_compact;
 
     auto * inp_attn = build_attn_inp_kv_msa(msa_enabled);
 

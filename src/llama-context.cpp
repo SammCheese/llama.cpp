@@ -462,6 +462,7 @@ llama_context::llama_context(
     cparams.moe_cache_borrow       = params.moe_cache_borrow;
     cparams.dense_borrow           = params.dense_borrow;
     cparams.kv_compact             = params.kv_compact;
+    cparams.kv_compact_mode        = params.kv_compact_mode;
 
     if (cparams.vision_vcd_alpha > 0.0f || (params.ctx_other != nullptr && params.ctx_other->cparams.kv_unified)) {
         cparams.kv_unified = true;
@@ -5951,6 +5952,7 @@ llama_context_params llama_context_default_params() {
         /*.vision_swa_pin              =*/ false,
         /*.adhd_no_kv_fog              =*/ false,
         /*.kv_compact                  =*/ false,
+        /*.kv_compact_mode             =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -6197,6 +6199,8 @@ struct llama_kv_compact_params llama_kv_compact_default_params(void) {
     p.ridge_v        = 1e-2f;
     p.mode           = 0;
     p.recompact_beta = true;
+    p.protect_p0     = -1;
+    p.protect_p1     = -1;
     return p;
 }
 

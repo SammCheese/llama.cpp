@@ -744,6 +744,15 @@ struct common_params {
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     bool    declarative_attn    = false; // Declarative Attention dynamic KV chunk masking (arXiv:2609.02737)
     int32_t da_chunk_size       = 2000;  // target token count per context chunk for Declarative Attention
+
+    bool    kv_compact          = false; // Attention Matching KV-cache compaction
+    float   kv_compact_ratio    = 4.0f;  // target middle-region compaction ratio (> 1.0)
+    int32_t kv_compact_target   = 0;     // explicit max compacted middle slots (0 = derive from ratio)
+    float   kv_compact_trigger  = 0.85f; // trigger threshold: (0, 1] = fraction of n_ctx_slot, > 1 = token count
+    int32_t kv_compact_mode     = 0;     // 0 = AM-full, 1 = evict-only, 2 = AM-beta
+    int32_t kv_compact_sink     = 8;     // untouched initial sink tokens
+    int32_t kv_compact_recent   = 64;    // untouched recent tail tokens
+    int32_t kv_compact_qref     = 256;   // max reference queries recorded per full-attention layer
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk

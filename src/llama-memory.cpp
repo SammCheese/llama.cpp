@@ -67,14 +67,20 @@ bool llama_memory_status_is_fail(llama_memory_status status) {
 }
 
 static thread_local int32_t * g_kv_cpu_budget = nullptr;
+static thread_local bool      g_kv_disable_compact_k_eq_v = false;
 
-llama_kv_cpu_budget_scope::llama_kv_cpu_budget_scope(int32_t n_cpu_kv)
-    : remaining(n_cpu_kv > 0 ? n_cpu_kv : 0), prev(g_kv_cpu_budget) {
+llama_kv_cpu_budget_scope::llama_kv_cpu_budget_scope(int32_t n_cpu_kv, bool disable_compact_k_eq_v)
+    : remaining(n_cpu_kv > 0 ? n_cpu_kv : 0),
+      prev(g_kv_cpu_budget),
+      disable_k_eq_v(disable_compact_k_eq_v),
+      prev_disable_k_eq_v(g_kv_disable_compact_k_eq_v) {
     g_kv_cpu_budget = &remaining;
+    g_kv_disable_compact_k_eq_v = disable_compact_k_eq_v;
 }
 
 llama_kv_cpu_budget_scope::~llama_kv_cpu_budget_scope() {
     g_kv_cpu_budget = prev;
+    g_kv_disable_compact_k_eq_v = prev_disable_k_eq_v;
 }
 
 bool llama_kv_cpu_budget_scope::try_consume() {
@@ -83,6 +89,10 @@ bool llama_kv_cpu_budget_scope::try_consume() {
         return true;
     }
     return false;
+}
+
+bool llama_kv_cpu_budget_scope::compact_k_eq_v_disabled() {
+    return g_kv_disable_compact_k_eq_v;
 }
 
 //

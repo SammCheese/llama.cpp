@@ -64,11 +64,14 @@ struct llama_memory_bufs {
 struct llama_kv_cpu_budget_scope {
     int32_t   remaining;
     int32_t * prev;
+    bool      disable_k_eq_v;
+    bool      prev_disable_k_eq_v;
 
-    explicit llama_kv_cpu_budget_scope(int32_t n_cpu_kv);
+    explicit llama_kv_cpu_budget_scope(int32_t n_cpu_kv, bool disable_compact_k_eq_v = false);
     ~llama_kv_cpu_budget_scope();
 
     static bool try_consume();
+    static bool compact_k_eq_v_disabled();
 };
 
 enum llama_memory_status {

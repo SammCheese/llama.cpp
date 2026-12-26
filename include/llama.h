@@ -468,6 +468,7 @@ extern "C" {
         bool dense_borrow;           // cache extra CPU dense FFN layers in spare/borrowed VRAM during decode, releasing for large prefills
         bool vision_swa_pin;         // keep multimodal KV cells visible in SWA layers beyond the sliding window
         bool adhd_no_kv_fog;         // disable KV attention working-memory fog in ADHD mode (used by adhd_safe)
+        bool kv_compact;             // prepare KV cache for Attention Matching compaction (disables compact K=V on unpermuted models)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -869,6 +870,43 @@ extern "C" {
               llama_seq_id seq_id,
                  llama_pos p0,
                  llama_pos p1);
+
+    //
+    // KV cache compaction via Attention Matching (experimental)
+    //
+
+    struct llama_kv_compact_params {
+        float   ratio;           // middle-region compaction ratio (e.g. 4.0 -> T/4 slots; <= 0 uses target_tokens)
+        int32_t target_tokens;   // explicit max compacted middle slots (0 = derive from ratio)
+        int32_t n_sink;          // initial tokens kept untouched (default: 4)
+        int32_t n_recent;        // most recent tokens kept untouched (default: 64)
+        int32_t min_keep;        // minimum compacted middle slots to retain (default: 16)
+        int32_t max_chunk;       // max middle tokens per solver chunk (default: 2048)
+        int32_t n_qref;          // max reference queries used per layer (default: 256)
+        float   ridge_beta;      // NNLS regularization toward uniform mass weight (default: 1e-4)
+        float   ridge_v;         // ridge regularization toward V_sel in value solve (default: 1e-3)
+        int32_t mode;            // 0 = full attention matching, 1 = eviction only, 2 = K_sel + NNLS beta only
+        bool    recompact_beta;  // include existing cell beta when re-compacting (default: true)
+    };
+
+    LLAMA_API struct llama_kv_compact_params llama_kv_compact_default_params(void);
+
+    // Enable (max_qref > 0) or disable (max_qref <= 0) recording post-RoPE attention queries for compaction
+    LLAMA_API void llama_kv_compact_qref_enable(struct llama_context * ctx, int32_t max_qref);
+
+    // Clear recorded reference queries (all sequences, or a single sequence)
+    LLAMA_API void llama_kv_compact_qref_clear(struct llama_context * ctx);
+    LLAMA_API void llama_kv_compact_qref_clear_seq(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // Return number of physical cells currently used by seq_id in the full-attention KV cache, or -1 if unsupported
+    LLAMA_API int32_t llama_kv_compact_seq_used(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // Compact full-attention KV cache of seq_id in place using recorded reference queries.
+    // Returns number of KV cells freed (>= 0), or < 0 on error.
+    LLAMA_API int32_t llama_kv_compact_seq(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+            struct llama_kv_compact_params params);
 
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]

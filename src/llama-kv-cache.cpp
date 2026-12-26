@@ -91,7 +91,7 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter_mmap) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
-    attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
+    attn_rot_bufs(no_alloc), kq_bias_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
     v_cells(*v_cells_impl) {
@@ -177,7 +177,8 @@ llama_kv_cache::llama_kv_cache(
         compact_k_eq_v = other->compact_k_eq_v;
         n_rot_k_eq_v   = other->n_rot_k_eq_v;
     } else if (swa_type == LLAMA_SWA_TYPE_NONE && !is_indexer && !v_trans && type_k == type_v &&
-            hparams.n_embd_head_k_eq_v_rot > 0 && !is_mla) {
+            hparams.n_embd_head_k_eq_v_rot > 0 && !is_mla &&
+            (!llama_kv_cpu_budget_scope::compact_k_eq_v_disabled() || hparams.compact_kv_prepermuted)) {
         const uint32_t bs = ggml_blck_size(type_k);
         if (hparams.n_embd_head_k_eq_v_rot % bs == 0 &&
                 (hparams.n_embd_head_k_full + hparams.n_embd_head_k_eq_v_rot) % bs == 0) {
@@ -629,6 +630,18 @@ void llama_kv_cache::clear(bool data) {
         vr.clear();
     }
 
+    if (kq_bias_any) {
+        for (auto & layer : layers) {
+            std::fill(layer.kq_bias_host.begin(), layer.kq_bias_host.end(), 0.0f);
+            layer.kq_bias_active = false;
+            if (layer.kq_bias && layer.kq_bias->buffer) {
+                ggml_backend_tensor_set(layer.kq_bias, layer.kq_bias_host.data(), 0, ggml_nbytes(layer.kq_bias));
+            }
+        }
+        kq_bias_any   = false;
+        kq_bias_dirty = false;
+    }
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
 #if defined(__linux__) || defined(__APPLE__)
@@ -693,10 +706,19 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     }
 
     if (seq_id >= 0) {
-        auto & cells = v_cells[seq_to_stream[seq_id]];
-        auto & head  = v_heads[seq_to_stream[seq_id]];
+        const uint32_t strm = seq_to_stream[seq_id];
+        auto & cells = v_cells[strm];
+        auto & head  = v_heads[strm];
 
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
+        if (kq_bias_any) {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (cells.is_empty(i)) {
+                    zero_cell_kq_bias(strm, i);
+                }
+            }
+            sync_kq_bias_to_device();
+        }
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
@@ -720,6 +742,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 }
 
                 cells.rm(i);
+                if (kq_bias_any) {
+                    zero_cell_kq_bias(s, i);
+                }
 
                 if (new_head == cells.size()) {
                     new_head = i;
@@ -736,6 +761,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             for (auto & vr : seq_vis_ranges) {
                 vr.clear();
             }
+        }
+        if (kq_bias_any) {
+            sync_kq_bias_to_device();
         }
     }
 
@@ -1533,6 +1561,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             }
 
             cells.pos_set(idx, ubatch.pos[i]);
+            if (kq_bias_any) {
+                zero_cell_kq_bias(sinfo.strm[s], idx);
+            }
 
             const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
             cells.mm_set(idx, is_embd ? 1 : 0);
@@ -1587,6 +1618,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         auto & head = v_heads[sinfo.strm[s]];
 
         head = sinfo.idxs[s].back() + 1;
+    }
+
+    if (kq_bias_dirty) {
+        sync_kq_bias_to_device();
     }
 }
 
@@ -1653,10 +1688,176 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     return v_cells[seq_to_stream[seq_id]];
+}
+
+llama_kv_cells & llama_kv_cache::get_cells_mut(llama_seq_id seq_id) {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    return v_cells[seq_to_stream[seq_id]];
+}
+
+uint32_t & llama_kv_cache::get_head_mut(llama_seq_id seq_id) {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    return v_heads[seq_to_stream[seq_id]];
+}
+
+bool llama_kv_cache::has_kq_bias(int32_t il) const {
+    if (!kq_bias_any) {
+        return false;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return false;
+    }
+    return layers[it->second].kq_bias_active;
+}
+
+bool llama_kv_cache::has_any_kq_bias() const {
+    return kq_bias_any;
+}
+
+void llama_kv_cache::ensure_kq_bias() {
+    if (other || layers.empty()) {
+        return;
+    }
+    if (layers[0].kq_bias != nullptr) {
+        return;
+    }
+
+    const uint64_t kv_size = get_size();
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+
+    for (auto & layer : layers) {
+        auto * cache = layer.k;
+        if (!cache) {
+            continue;
+        }
+        const uint32_t n_head = hparams.n_head(layer.il);
+        const auto buft = layer_in_file(layer.il)
+            ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
+            : ggml_backend_buffer_get_type(cache->buffer);
+        auto & ctx = ctx_map[buft];
+        if (!ctx) {
+            ggml_init_params params = { 2 * layers.size() * ggml_tensor_overhead(), nullptr, true };
+            ctx.reset(ggml_init(params));
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for KV compaction bias");
+            }
+        }
+
+        layer.kq_bias = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, kv_size, n_head, n_stream);
+        ggml_format_name(layer.kq_bias, "cache_kq_bias_l%d", layer.il);
+        layer.kq_bias_host.assign(kv_size * n_head * n_stream, 0.0f);
+    }
+
+    for (auto & [buft, ctx] : ctx_map) {
+        auto * buf = kq_bias_bufs.emplace(std::move(ctx), buft, "KV compaction bias");
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_clear(buf, 0);
+    }
+}
+
+void llama_kv_cache::set_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_idx, uint32_t h_kv, float beta) {
+    const int32_t ikv = map_layer_ids.at(il);
+    auto & layer = layers[ikv];
+    if (layer.kq_bias_host.empty()) {
+        return;
+    }
+
+    const uint64_t kv_size   = get_size();
+    const uint32_t n_head    = hparams.n_head(il);
+    const uint32_t n_head_kv = hparams.n_head_kv(il);
+    const uint32_t gqa       = n_head / n_head_kv;
+
+    for (uint32_t g = 0; g < gqa; ++g) {
+        const uint32_t h = h_kv * gqa + g;
+        layer.kq_bias_host[(size_t)(strm * n_head + h) * kv_size + cell_idx] = beta;
+    }
+    if (beta != 0.0f) {
+        layer.kq_bias_active = true;
+        kq_bias_any          = true;
+    }
+    kq_bias_dirty = true;
+}
+
+float llama_kv_cache::get_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_idx, uint32_t h_kv) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    const auto & layer = layers[ikv];
+    if (!layer.kq_bias_active || layer.kq_bias_host.empty()) {
+        return 0.0f;
+    }
+
+    const uint64_t kv_size   = get_size();
+    const uint32_t n_head    = hparams.n_head(il);
+    const uint32_t n_head_kv = hparams.n_head_kv(il);
+    const uint32_t gqa       = n_head / n_head_kv;
+    const uint32_t h         = h_kv * gqa;
+    return layer.kq_bias_host[(size_t)(strm * n_head + h) * kv_size + cell_idx];
+}
+
+void llama_kv_cache::zero_cell_kq_bias(uint32_t strm, uint32_t cell_idx) {
+    if (!kq_bias_any) {
+        return;
+    }
+    const uint64_t kv_size = get_size();
+    for (auto & layer : layers) {
+        if (!layer.kq_bias_active || layer.kq_bias_host.empty()) {
+            continue;
+        }
+        const uint32_t n_head = hparams.n_head(layer.il);
+        for (uint32_t h = 0; h < n_head; ++h) {
+            float & ref = layer.kq_bias_host[(size_t)(strm * n_head + h) * kv_size + cell_idx];
+            if (ref != 0.0f) {
+                ref = 0.0f;
+                kq_bias_dirty = true;
+            }
+        }
+    }
+}
+
+void llama_kv_cache::sync_kq_bias_to_device() {
+    if (!kq_bias_dirty) {
+        return;
+    }
+    for (const auto & layer : layers) {
+        if (layer.kq_bias && layer.kq_bias->buffer && !layer.kq_bias_host.empty()) {
+            ggml_backend_tensor_set(layer.kq_bias, layer.kq_bias_host.data(), 0, ggml_nbytes(layer.kq_bias));
+        }
+    }
+    kq_bias_dirty = false;
+}
+
+ggml_tensor * llama_kv_cache::get_kq_bias(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (!has_kq_bias(il)) {
+        return nullptr;
+    }
+    const int32_t ikv = map_layer_ids.at(il);
+    const auto & layer = layers[ikv];
+    if (!layer.kq_bias) {
+        return nullptr;
+    }
+
+    const uint64_t kv_size = get_size();
+    const uint32_t n_head  = hparams.n_head(il);
+    const uint32_t ns      = sinfo.s1 - sinfo.s0 + 1;
+
+    return ggml_view_4d(ctx, layer.kq_bias,
+            n_kv, 1, n_head, ns,
+            kv_size * sizeof(float),
+            kv_size * sizeof(float),
+            kv_size * n_head * sizeof(float),
+            kv_size * n_head * sizeof(float) * sinfo.s0);
 }
 
 uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
@@ -1759,7 +1960,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(
 }
 
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
-    if (n_stream != 1) {
+    if (n_stream != 1 || kq_bias_any) {
         return 0;
     }
 
@@ -3747,6 +3948,10 @@ ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
 
 ggml_tensor * llama_kv_cache_context::get_v_scale(int32_t il) const {
     return kv->get_v_scale(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_kq_bias(ggml_context * ctx, int32_t il) const {
+    return kv->get_kq_bias(ctx, il, n_kv, sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {

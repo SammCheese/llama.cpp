@@ -3506,7 +3506,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * kv_bias) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     bool kv_on_cpu = false;
@@ -3565,6 +3566,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
+        if (kv_bias) {
+            GGML_ASSERT(kv_rows == nullptr);
+            ggml_tensor * kq_mask_f32 = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+            ggml_tensor * mask_rep    = ggml_repeat_4d(ctx0, kq_mask_f32, kq_mask->ne[0], kq_mask->ne[1], q->ne[2], kq_mask->ne[3]);
+            kq_mask = ggml_cast(ctx0, ggml_add(ctx0, mask_rep, kv_bias), GGML_TYPE_F16);
+        }
+
         if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
@@ -3572,6 +3580,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
+        ggml_format_name(cur, "fattn-%d", il);
         if (kv_on_cpu && backend_cpu && ggml_backend_supports_op(backend_cpu, cur)) {
             // keep FA on CPU so ggml_backend_sched does not copy the CPU KV cache back to GPU
             ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
@@ -3606,6 +3615,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_mul(ctx0, cur, v_scale);
         }
     } else {
+        if (kv_bias) {
+            ggml_tensor * mask_rep = ggml_repeat_4d(ctx0, kq_mask, kq_mask->ne[0], kq_mask->ne[1], q->ne[2], kq_mask->ne[3]);
+            kq_mask = ggml_add(ctx0, mask_rep, kv_bias);
+        }
         // add the bias to the mask
         if (bias) {
             ggml_tensor * bias_dense = bias;
@@ -3928,7 +3941,8 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il),
+            cparams.training ? nullptr : mctx_cur->get_kq_bias(ctx0, il));
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {
@@ -4259,7 +4273,8 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il),
+            use_kv_cur ? nullptr : mctx_cur->get_kq_bias(ctx0, il));
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {

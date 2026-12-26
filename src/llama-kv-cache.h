@@ -191,8 +191,22 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
+    bool          get_v_trans() const { return v_trans; }
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+    llama_kv_cells       & get_cells_mut(llama_seq_id seq_id);
+    uint32_t             & get_head_mut(llama_seq_id seq_id);
+
+    // per-cell attention mass bias (Attention Matching KV compaction)
+    bool          has_kq_bias(int32_t il) const;
+    bool          has_any_kq_bias() const;
+    void          ensure_kq_bias();
+    void          set_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_idx, uint32_t h_kv, float beta);
+    float         get_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_idx, uint32_t h_kv) const;
+    void          zero_cell_kq_bias(uint32_t strm, uint32_t cell_idx);
+    void          sync_kq_bias_to_device();
+    ggml_tensor * get_kq_bias(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
@@ -232,6 +246,7 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+    ggml_tensor * get_kq_bias(ggml_context * ctx, int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
@@ -322,6 +337,10 @@ private:
 
         ggml_tensor * k_signs = nullptr;
         ggml_tensor * v_signs = nullptr;
+
+        ggml_tensor * kq_bias = nullptr;
+        std::vector<float> kq_bias_host;
+        bool kq_bias_active = false;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -352,6 +371,11 @@ private:
 
     // keep constants separate from mutable KV buffers
     llama_memory_bufs attn_rot_bufs;
+
+    // lazily allocated per-layer attention-mass bias buffers for KV compaction
+    llama_memory_bufs kq_bias_bufs;
+    bool kq_bias_any   = false;
+    bool kq_bias_dirty = false;
 
     void init_rotation(const char * name_tag);
 
@@ -496,6 +520,7 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+    ggml_tensor * get_kq_bias(ggml_context * ctx, int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory

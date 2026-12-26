@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -460,6 +461,7 @@ llama_context::llama_context(
     cparams.n_cpu_kv               = std::max<int32_t>(0, params.n_cpu_kv);
     cparams.moe_cache_borrow       = params.moe_cache_borrow;
     cparams.dense_borrow           = params.dense_borrow;
+    cparams.kv_compact             = params.kv_compact;
 
     if (cparams.vision_vcd_alpha > 0.0f || (params.ctx_other != nullptr && params.ctx_other->cparams.kv_unified)) {
         cparams.kv_unified = true;
@@ -2523,6 +2525,12 @@ bool llama_context::set_parallel_branch_cvec(
 }
 
 void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+    if (kv_qref_rec && kv_qref_rec->max_qref > 0 && cb_eval != llama_kv_qref_recorder::eval_cb) {
+        kv_qref_rec->user_cb = cb_eval;
+        kv_qref_rec->user_ud = cb_eval_user_data;
+        return;
+    }
+
     const bool changed = (cparams.cb_eval != cb_eval) || (cparams.cb_eval_user_data != cb_eval_user_data);
     cparams.cb_eval           = cb_eval;
     cparams.cb_eval_user_data = cb_eval_user_data;
@@ -2535,7 +2543,70 @@ void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, 
     }
 }
 
+void llama_context::invalidate_graph_reuse() {
+    gf_res_prev_active = nullptr;
+}
+
+void llama_context::kv_compact_qref_enable(int32_t max_qref) {
+    if (max_qref <= 0) {
+        if (kv_qref_rec && kv_qref_rec->max_qref > 0) {
+            auto prev_cb = kv_qref_rec->user_cb;
+            auto prev_ud = kv_qref_rec->user_ud;
+            kv_qref_rec->max_qref = 0;
+            kv_qref_rec->clear();
+            set_eval_callback(prev_cb, prev_ud);
+        }
+        return;
+    }
+
+    if (!kv_qref_rec) {
+        kv_qref_rec = std::make_unique<llama_kv_qref_recorder>();
+    }
+
+    const bool was_active = kv_qref_rec->max_qref > 0;
+    if (!was_active) {
+        kv_qref_rec->user_cb = cparams.cb_eval;
+        kv_qref_rec->user_ud = cparams.cb_eval_user_data;
+    }
+    kv_qref_rec->max_qref = max_qref;
+    kv_qref_rec->target_layers.clear();
+    if (auto * kv = llama_kv_compact_find_cache(this)) {
+        for (uint32_t il : kv->get_layer_ids()) {
+            kv_qref_rec->target_layers.insert((int32_t) il);
+        }
+    }
+
+    set_eval_callback(llama_kv_qref_recorder::eval_cb, kv_qref_rec.get());
+}
+
+void llama_context::kv_compact_qref_clear() {
+    if (kv_qref_rec) {
+        kv_qref_rec->clear();
+    }
+}
+
+void llama_context::kv_compact_qref_clear_seq(llama_seq_id seq_id) {
+    if (kv_qref_rec) {
+        kv_qref_rec->clear_seq(seq_id);
+    }
+}
+
+int32_t llama_context::kv_compact_seq_used(llama_seq_id seq_id) {
+    return llama_kv_compact_seq_used_impl(this, seq_id);
+}
+
+int32_t llama_context::kv_compact_seq(llama_seq_id seq_id, const llama_kv_compact_params & params) {
+    return llama_kv_compact_run(this, seq_id, params, kv_qref_rec.get());
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    if (kv_qref_rec && kv_qref_rec->max_qref > 0 && ubatch.pos && ubatch.n_tokens > 0) {
+        kv_qref_rec->cur_pos.assign(ubatch.pos, ubatch.pos + ubatch.n_tokens);
+        kv_qref_rec->cur_seq.resize(ubatch.n_tokens);
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            kv_qref_rec->cur_seq[i] = (ubatch.seq_id && ubatch.seq_id[i]) ? ubatch.seq_id[i][0] : 0;
+        }
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -5879,6 +5950,7 @@ llama_context_params llama_context_default_params() {
         /*.dense_borrow                =*/ false,
         /*.vision_swa_pin              =*/ false,
         /*.adhd_no_kv_fog              =*/ false,
+        /*.kv_compact                  =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -6110,6 +6182,42 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
 
 void llama_set_eval_callback(llama_context * ctx, ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
     ctx->set_eval_callback(cb_eval, cb_eval_user_data);
+}
+
+struct llama_kv_compact_params llama_kv_compact_default_params(void) {
+    llama_kv_compact_params p = {};
+    p.ratio          = 4.0f;
+    p.target_tokens  = 0;
+    p.n_sink         = 4;
+    p.n_recent       = 64;
+    p.min_keep       = 16;
+    p.max_chunk      = 512;
+    p.n_qref         = 256;
+    p.ridge_beta     = 1e-2f;
+    p.ridge_v        = 1e-2f;
+    p.mode           = 0;
+    p.recompact_beta = true;
+    return p;
+}
+
+void llama_kv_compact_qref_enable(struct llama_context * ctx, int32_t max_qref) {
+    ctx->kv_compact_qref_enable(max_qref);
+}
+
+void llama_kv_compact_qref_clear(struct llama_context * ctx) {
+    ctx->kv_compact_qref_clear();
+}
+
+void llama_kv_compact_qref_clear_seq(struct llama_context * ctx, llama_seq_id seq_id) {
+    ctx->kv_compact_qref_clear_seq(seq_id);
+}
+
+int32_t llama_kv_compact_seq_used(struct llama_context * ctx, llama_seq_id seq_id) {
+    return ctx->kv_compact_seq_used(seq_id);
+}
+
+int32_t llama_kv_compact_seq(struct llama_context * ctx, llama_seq_id seq_id, struct llama_kv_compact_params params) {
+    return ctx->kv_compact_seq(seq_id, params);
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {

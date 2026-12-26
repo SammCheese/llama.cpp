@@ -430,6 +430,14 @@ struct server_slot {
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
+
+    // Attention Matching KV-cache compaction tracking (physical cells freed vs logical prompt.n_tokens())
+    int32_t kv_compact_freed   = 0;
+    int32_t kv_compact_pos_end = 0;
+
+    int32_t n_kv_used() const {
+        return std::max<int32_t>(0, prompt.n_tokens() - kv_compact_freed);
+    }
     // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
     // the checkpoints stay valid, the recompute makes the same tokens
     llama_tokens preempt_tokens;
@@ -438,7 +446,7 @@ struct server_slot {
     uint64_t     preempt_epoch = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
-        if (prompt.tokens.size() == 0) {
+        if (prompt.tokens.size() == 0 || kv_compact_freed > 0) {
             return false;
         }
 
@@ -474,6 +482,12 @@ struct server_slot {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+        } else {
+            kv_compact_freed   = 0;
+            kv_compact_pos_end = 0;
+            if (ctx_tgt) {
+                llama_kv_compact_qref_clear_seq(ctx_tgt, id);
+            }
         }
 
         return res;
@@ -486,11 +500,14 @@ struct server_slot {
         da.reset();
         if (ctx_tgt) {
             llama_memory_seq_mask_set(llama_get_memory(ctx_tgt), id, nullptr, 0);
+            llama_kv_compact_qref_clear_seq(ctx_tgt, id);
         }
 
         prompt.clear();
 
-        shares_cells = false;
+        shares_cells       = false;
+        kv_compact_freed   = 0;
+        kv_compact_pos_end = 0;
     }
 
     common_da_state da;
@@ -730,7 +747,7 @@ struct server_slot {
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        int n_draft_max = n_ctx - (ctx_dft ? prompt.n_tokens() : n_kv_used()) - 2;
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -970,6 +987,9 @@ struct server_slot {
             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
             res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
             res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
+            if (kv_compact_freed > 0) {
+                res["n_kv_compacted_freed"] = kv_compact_freed;
+            }
             res["params"] = ptask->params.to_json(only_metrics);
             res["next_token"] = json::array({
                 {
@@ -1692,6 +1712,8 @@ private:
                 reason = "it needs --kv-unified";
             } else if (params_base.ctx_shift) {
                 reason = "not compatible with --context-shift";
+            } else if (params_base.kv_compact) {
+                reason = "not compatible with --kv-compact";
             } else if (params_base.n_cache_reuse > 0) {
                 reason = "not compatible with --cache-reuse";
             } else if (n_swa > 0) {
@@ -1753,6 +1775,14 @@ private:
             };
 
             slot.reset();
+        }
+
+        if (params_base.kv_compact) {
+            llama_kv_compact_qref_enable(ctx_tgt, params_base.kv_compact_qref);
+            SRV_INF("KV-cache compaction enabled (mode=%d, ratio=%.2f, target=%d, trigger=%.2f, sink=%d, recent=%d, qref=%d)\n",
+                    params_base.kv_compact_mode, params_base.kv_compact_ratio, params_base.kv_compact_target,
+                    params_base.kv_compact_trigger, params_base.kv_compact_sink, params_base.kv_compact_recent,
+                    params_base.kv_compact_qref);
         }
 
         {
@@ -2477,7 +2507,7 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (!params_base.ctx_shift && !params_base.kv_compact && slot.n_kv_used() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -4123,6 +4153,73 @@ private:
         });
     }
 
+    int32_t kv_compact_trigger_cells(const server_slot & slot) const {
+        if (params_base.kv_compact_trigger > 1.0f) {
+            return std::clamp<int32_t>((int32_t) params_base.kv_compact_trigger,
+                    params_base.kv_compact_sink + params_base.kv_compact_recent + 32,
+                    std::max<int32_t>(1, slot.n_ctx - 4));
+        }
+        const float frac = std::clamp(params_base.kv_compact_trigger, 0.1f, 0.99f);
+        return std::clamp<int32_t>((int32_t) std::llround((double) slot.n_ctx * (double) frac),
+                params_base.kv_compact_sink + params_base.kv_compact_recent + 32,
+                std::max<int32_t>(1, slot.n_ctx - 4));
+    }
+
+    bool try_kv_compact_slot(server_slot & slot, int32_t extra_tokens_needed) {
+        if (!params_base.kv_compact || slot.shares_cells) {
+            return false;
+        }
+        if (slot.task && (slot.task->is_parent() || slot.task->is_child())) {
+            return false;
+        }
+        const int32_t used = llama_kv_compact_seq_used(ctx_tgt, slot.id);
+        if (used <= 0) {
+            return false;
+        }
+        const int32_t trigger = kv_compact_trigger_cells(slot);
+        if (used + extra_tokens_needed < trigger && used + extra_tokens_needed < slot.n_ctx - 2) {
+            return false;
+        }
+
+        llama_kv_compact_params cp = llama_kv_compact_default_params();
+        cp.ratio          = params_base.kv_compact_ratio;
+        cp.target_tokens  = params_base.kv_compact_target;
+        cp.n_sink         = params_base.kv_compact_sink;
+        cp.n_recent       = params_base.kv_compact_recent;
+        cp.n_qref         = params_base.kv_compact_qref;
+        cp.mode           = params_base.kv_compact_mode;
+        cp.recompact_beta = true;
+
+        // If extra_tokens_needed would still overflow n_ctx after ratio compaction, tighten target_tokens to fit
+        const int32_t T = used - cp.n_sink - cp.n_recent;
+        if (T <= cp.min_keep) {
+            return false;
+        }
+        if (used + extra_tokens_needed >= slot.n_ctx - 2) {
+            const int32_t max_mid_to_fit = slot.n_ctx - 4 - cp.n_sink - cp.n_recent - extra_tokens_needed;
+            if (max_mid_to_fit >= cp.min_keep) {
+                cp.target_tokens = cp.target_tokens > 0 ? std::min(cp.target_tokens, max_mid_to_fit) : max_mid_to_fit;
+            }
+        }
+
+        const int64_t t0 = ggml_time_us();
+        const int32_t freed = llama_kv_compact_seq(ctx_tgt, slot.id, cp);
+        if (freed <= 0) {
+            if (freed < 0) {
+                SLT_WRN(slot, "KV compaction returned error %d\n", freed);
+            }
+            return false;
+        }
+
+        slot.kv_compact_freed += freed;
+        slot.kv_compact_pos_end = std::max(slot.kv_compact_pos_end, slot.prompt.n_tokens() - cp.n_recent);
+        slot.prompt.checkpoints.clear();
+
+        SLT_INF(slot, "KV compaction freed %d cells in %.1f ms (mode=%d, physical %d -> %d / %d, logical %d)\n",
+                freed, (ggml_time_us() - t0) / 1000.0, cp.mode, used, used - freed, slot.n_ctx, slot.prompt.n_tokens());
+        return true;
+    }
+
     void pre_decode() {
         start_waiting_slots();
         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
@@ -4149,8 +4246,17 @@ private:
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
                 return;
             }
-            if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+            if (slot.state == SLOT_STATE_GENERATING && params_base.kv_compact) {
+                try_kv_compact_slot(slot, 1);
+            }
+            if (slot.state == SLOT_STATE_GENERATING && slot.n_kv_used() + 1 >= slot.n_ctx) {
                 if (!params_base.ctx_shift) {
+                    if (params_base.kv_compact) {
+                        slot.truncated      = true;
+                        slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
+                        slot.has_next_token = false;
+                        return;
+                    }
                     // this check is redundant (for good)
                     // we should never get here, because generation should already stopped in process_token()
                     send_error(slot, "context shift is disabled", ERROR_TYPE_SERVER);
@@ -4483,7 +4589,8 @@ private:
                                 return;
                             }
                         } else {
-                            if (slot.task->n_tokens() >= slot.n_ctx) {
+                            if (slot.task->n_tokens() >= slot.n_ctx &&
+                                (!params_base.kv_compact || slot.task->is_parent() || slot.task->is_child())) {
                                 send_error(slot,
                                            string_format("request (%d tokens) exceeds the available context size (%d "
                                                          "tokens), try increasing it",
@@ -4532,7 +4639,8 @@ private:
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
                                     !slot.prompt.tokens.has_mtmd &&
-                                    !slot.shares_cells;
+                                    !slot.shares_cells &&
+                                    slot.kv_compact_freed == 0;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
                                     SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
@@ -4703,6 +4811,15 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        if (slot.kv_compact_freed > 0 && n_past < slot.kv_compact_pos_end) {
+                            SLT_WRN(slot, "prompt diverged inside compacted KV region (n_past = %d < %d); clearing slot for clean re-prefill\n",
+                                    n_past, slot.kv_compact_pos_end);
+                            n_past = 0;
+                            slot.kv_compact_freed   = 0;
+                            slot.kv_compact_pos_end = 0;
+                            llama_kv_compact_qref_clear_seq(ctx_tgt, slot.id);
+                        }
+
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -4743,7 +4860,12 @@ private:
                     slot.mem.seq_rm(slot.id, p0, -1);
 
                     if (p0 == 0) {
-                        slot.shares_cells = false;
+                        slot.shares_cells       = false;
+                        slot.kv_compact_freed   = 0;
+                        slot.kv_compact_pos_end = 0;
+                        if (params_base.kv_compact) {
+                            llama_kv_compact_qref_clear_seq(ctx_tgt, slot.id);
+                        }
                     }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
@@ -4778,7 +4900,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && slot.kv_compact_freed == 0;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4811,6 +4933,21 @@ private:
                             cur_token_idx == slot.n_tokens_split
                         ) {
                             break;
+                        }
+
+                        // compact before decoding a media chunk if physical KV space is tight
+                        if (params_base.kv_compact) {
+                            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+                            const int32_t chunk_toks = (int32_t) mtmd_input_chunk_get_n_tokens(chunk.get());
+                            try_kv_compact_slot(slot, chunk_toks);
+                            if (slot.n_kv_used() + chunk_toks >= slot.n_ctx) {
+                                send_error(slot,
+                                           string_format("media chunk (%d tokens) exceeds remaining KV capacity (%d / %d) even after compaction",
+                                                         chunk_toks, slot.n_kv_used(), slot.n_ctx),
+                                           ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                slot.release();
+                                return;
+                            }
                         }
 
                         // process the mtmd chunk
@@ -4851,8 +4988,24 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // compact between prefill chunks if physical KV cache reached trigger
+                    if (params_base.kv_compact && slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                        try_kv_compact_slot(slot, 1);
+                        if (slot.n_kv_used() + 1 >= slot.n_ctx) {
+                            send_error(slot,
+                                       string_format("prompt exceeds context capacity (%d / %d physical KV cells) even after compaction",
+                                                     slot.n_kv_used(), slot.n_ctx),
+                                       ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                            slot.release();
+                            return;
+                        }
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                        if (params_base.kv_compact && slot.n_kv_used() + 1 >= slot.n_ctx) {
+                            break; // decode current batch first, then compact on next iteration
+                        }
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {

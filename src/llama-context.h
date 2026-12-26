@@ -6,6 +6,7 @@
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "llama-kv-compaction.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
 #include "llama-sparse-ffn.h"
@@ -165,6 +166,13 @@ struct llama_context {
                 int32_t   n_embd);
 
     void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+
+    void invalidate_graph_reuse();
+    void kv_compact_qref_enable(int32_t max_qref);
+    void kv_compact_qref_clear();
+    void kv_compact_qref_clear_seq(llama_seq_id seq_id);
+    int32_t kv_compact_seq_used(llama_seq_id seq_id);
+    int32_t kv_compact_seq(llama_seq_id seq_id, const llama_kv_compact_params & params);
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -387,6 +395,7 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+    std::unique_ptr<llama_kv_qref_recorder> kv_qref_rec;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
     llama_dense_cache_ptr dense_cache;

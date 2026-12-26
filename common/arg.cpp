@@ -2607,6 +2607,62 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DA_CHUNK_SIZE"));
     add_opt(common_arg(
+        {"--kv-compact"},
+        "enable automatic Attention Matching KV-cache compaction without text summarization (default: false)",
+        [](common_params & params) {
+            params.kv_compact = true;
+        }
+    ).set_env("LLAMA_ARG_KV_COMPACT"));
+    add_opt(common_arg(
+        {"--kv-compact-ratio"}, "F",
+        string_format("KV compaction middle-region target ratio (> 1.0, default: %.1f)", params.kv_compact_ratio),
+        [](common_params & params, const std::string & value) {
+            params.kv_compact_ratio = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_KV_COMPACT_RATIO"));
+    add_opt(common_arg(
+        {"--kv-compact-target"}, "N",
+        string_format("KV compaction explicit max middle tokens (0 = use ratio, default: %d)", params.kv_compact_target),
+        [](common_params & params, int value) {
+            params.kv_compact_target = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_KV_COMPACT_TARGET"));
+    add_opt(common_arg(
+        {"--kv-compact-trigger"}, "F",
+        string_format("KV compaction fill threshold: (0, 1] = fraction of slot context, > 1 = token count (default: %.2f)", params.kv_compact_trigger),
+        [](common_params & params, const std::string & value) {
+            params.kv_compact_trigger = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_KV_COMPACT_TRIGGER"));
+    add_opt(common_arg(
+        {"--kv-compact-mode"}, "N",
+        string_format("KV compaction mode: 0 = AM-full (K_sel + beta + V'), 1 = evict-only, 2 = AM-beta (K_sel + beta) (default: %d)", params.kv_compact_mode),
+        [](common_params & params, int value) {
+            params.kv_compact_mode = std::clamp(value, 0, 2);
+        }
+    ).set_env("LLAMA_ARG_KV_COMPACT_MODE"));
+    add_opt(common_arg(
+        {"--kv-compact-sink"}, "N",
+        string_format("KV compaction untouched initial sink tokens (default: %d)", params.kv_compact_sink),
+        [](common_params & params, int value) {
+            params.kv_compact_sink = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_KV_COMPACT_SINK"));
+    add_opt(common_arg(
+        {"--kv-compact-recent"}, "N",
+        string_format("KV compaction untouched recent tail tokens (default: %d)", params.kv_compact_recent),
+        [](common_params & params, int value) {
+            params.kv_compact_recent = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_KV_COMPACT_RECENT"));
+    add_opt(common_arg(
+        {"--kv-compact-qref"}, "N",
+        string_format("KV compaction max reference queries recorded per full-attention layer (default: %d)", params.kv_compact_qref),
+        [](common_params & params, int value) {
+            params.kv_compact_qref = std::clamp(value, 32, 2048);
+        }
+    ).set_env("LLAMA_ARG_KV_COMPACT_QREF"));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {

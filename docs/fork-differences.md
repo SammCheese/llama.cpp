@@ -2,7 +2,7 @@
 
 > **AI Disclaimer:** The fork-specific features, tooling, and documentation described in this document were largely written and iterated on with AI assistance. They are experimental extensions built for personal research and local inference workflows.
 
-This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds twenty groups of extensions:
+This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds twenty-two groups of extensions:
 
 1. **Compact K=V Global KV Cache for Gemma 4 & Gemma 4 Assistant**
 2. **Independent SWA KV Cache Types (`-ctks` / `-ctvs`) & Quantized KV Rotation Defaults**
@@ -24,6 +24,8 @@ This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds
 18. **Visual Grounding: PAI Attention Boost (`--vision-attn-bias`), SWA Image Pinning (`--vision-swa-pin`) & 1-Pass Batched VCD (`--vision-vcd-alpha`)**
 19. **Smooth Sampling (`--smoothing-factor`, Kalomaze `smooth-sampling-v1`)**
 20. **GGUF Tensor Alignment & Metadata-Only First Split (`--alignment`, `--no-tensor-first-split`)**
+21. **`gguf-refine` Patches: CUDA GPU Weight Quantizer, `--load-mode dio+map`, Parallel MoE `imatrix`, `--tokens-file` & `--target-tie-experts`**
+22. **Attention Matching KV-Cache Compaction (`--kv-compact`)**
 
 ---
 
@@ -440,6 +442,62 @@ Supports block-level filesystem deduplication (e.g. ZFS `recordsize`, Btrfs/XFS 
 
 ---
 
+## 21. `gguf-refine` Patches (CUDA Weight Quantizer, `--load-mode dio+map`, Parallel MoE `imatrix`, `--tokens-file`)
+
+Ports six standalone patches from `gguf-refine` (credits: `@AesSedai` and `@ServeurpersoCom`), integrated cleanly with upstream `--target-scoring` / `dkl_probes` and this fork's GGUF alignment flags.
+
+- **CUDA GPU weight quantizer & `--target-tie-experts` (`ggml/src/ggml-cuda/quantize-weights.{cu,cuh}`, `src/llama-quant.cpp`, `tools/quantize/quantize.cpp`, `tests/test-quantize-cuda.cpp`):**
+  - Offloads `llama-quantize` weight quantization (`F16`/`BF16`/`F32` -> all K-quants, IQ1/2/3/4, `MXFP4`, legacy, `F16`, `BF16`) to CUDA with batched GPU execution, verified at `287 / 287` exact CPU-vs-CUDA parity (`0` diffs across `4M` elements; `29x-166x` speedups on RTX 2070, `14x-58x` faster `--target-bpw` sweeps).
+  - Adds `--target-tie-experts` to tie routed MoE expert tensor quant choices across a layer, adds `MXFP4` candidates to BPW targeting, and writes `BPW-V3` unpruned state files.
+- **Hybrid DirectIO + mmap loader (`--load-mode dio+map`, `src/llama-mmap.{h,cpp}`, `src/llama-model-loader.{h,cpp}`, `src/llama-model.cpp`):**
+  - Uses DirectIO for GPU-destined tensors (avoiding OS page-cache pollution on large VRAM uploads) while keeping host-resident CPU/MoE tensors memory-mapped.
+- **Parallel OpenMP MoE `llama-imatrix` (`tools/imatrix/imatrix.cpp`, `tools/imatrix/CMakeLists.txt`):**
+  - Buckets routed token rows per expert and accumulates importance-matrix statistics in parallel across OpenMP threads.
+- **Raw token-ID perplexity evaluation (`llama-perplexity --tokens-file`, `tools/perplexity/perplexity.cpp`, `common/arg.cpp`):**
+  - Scores pre-tokenized `int32` token files directly so chat-template markup and special tokens stay exact.
+- **Configurable CUDA pinned host buffer cap & `--fit` underflow fix (`ggml/src/ggml-cuda/ggml-cuda.cu`, `common/fit.cpp`):**
+  - Exposes `GGML_CUDA_HOST_MAX_BUFFER_SIZE_MB` (default `4 GiB` on Windows, `8 GiB` on non-Windows) for pinned host buffer chunk caps, and guards `n_layer`/`n_part` underflow in `common/fit.cpp`.
+- **New CLI options, env vars & C API fields:**
+  - `--load-mode dio+map` (`LLAMA_LOAD_MODE_DIO_MAP` in `include/llama.h`)
+  - `llama-quantize`: `--target-tie-experts` (`llama_model_quantize_params::target_tie_experts`)
+  - `llama-perplexity`: `--tokens-file <FNAME>` (`common_params::tokens_file`)
+  - `GGML_CUDA_HOST_MAX_BUFFER_SIZE_MB` env var
+- **Modified / added files:** `ggml/src/ggml-cuda/quantize-weights.cu`, `ggml/src/ggml-cuda/quantize-weights.cuh`, `ggml/src/ggml-cuda/CMakeLists.txt`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-quants.h`, `ggml/src/ggml-quants.c`, `include/llama.h`, `src/llama-mmap.h`, `src/llama-mmap.cpp`, `src/llama-model-loader.h`, `src/llama-model-loader.cpp`, `src/llama-model.cpp`, `src/llama-quant.cpp`, `src/llama.cpp`, `common/common.h`, `common/arg.cpp`, `common/fit.cpp`, `tools/imatrix/CMakeLists.txt`, `tools/imatrix/imatrix.cpp`, `tools/perplexity/perplexity.cpp`, `tools/quantize/quantize.cpp`, `tools/quantize/README.md`, `tests/test-quantize-cuda.cpp`, `tests/CMakeLists.txt`.
+
+---
+
+## 22. Attention Matching KV-Cache Compaction (`--kv-compact`)
+
+Compacts full-attention KV caches directly in place via training-free Attention Matching (key selection + NNLS attention-mass bias `beta` + closed-form Ridge LS value refit `V'`) without external summarization models or text re-prefill, freeing physical KV slots while preserving original RoPE positions and logical prefix cache alignment.
+
+- **How it works (`src/llama-kv-compaction.{h,cpp}`, `src/llama-kv-cache.{h,cpp}`, `src/llama-graph.{h,cpp}`):**
+  - Captures per-sequence stratified post-RoPE/post-norm reference queries `Q_ref` (50% deterministic reservoir sample of history + 50% recent ring buffer) directly off `fattn-<il>` nodes during normal prefill/decode with zero extra forward pass.
+  - Protects initial sink tokens (`--kv-compact-sink`) and recent tail tokens (`--kv-compact-recent`), then compacts the middle `T` full-attention KV cells down to `M = min(target, ceil(T / ratio))` per KV head across full-attention layers (supports `llama_kv_cache`, `llama_kv_cache_iswa`, `llama_memory_hybrid`, `llama_memory_hybrid_iswa`; automatically disables Gemma 4 `compact_k_eq_v` on unpermuted GGUFs when `--kv-compact` is enabled).
+  - Computes exact full-context causal softmax denominators `Z_tot(q)` across all visible cells (including sinks and recent tokens), gates in-middle history queries to long-range keys (`pos(q) - pos(k) >= max(32, n_recent)`), selects global top-`M` keys per `(layer, kv_head)`, solves coordinate-descent NNLS for per-head attention-mass bias `beta` (regularized toward `w = 1.0`), and solves constant-V-invariant Cholesky Ridge LS for `V'` (regularized toward `V_sel`), parallelized across CPU threads.
+  - Stores per-layer `F32` `kq_bias` lazily in `llama_kv_cache` (zero overhead when unused) and adds it into the 3D per-head `kq_mask` (`mask->ne[2] == n_head`) before `ggml_flash_attn_ext` (works on CUDA and CPU with zero kernel changes).
+  - Supports multimodal KV caches (never shifts RoPE or M-RoPE positions; keeps untouched sink/recent `mm` flags intact while clearing stale `mm` flags on compacted mixed middle slots so PAI/VCD stay consistent).
+- **`llama-server` integration (`tools/server/server-context.cpp`):**
+  - Automatically compacts a slot in place during generation, between chunked prefill batches, and before media chunks whenever physical KV fill reaches `--kv-compact-trigger`.
+  - Tracks physical freed cells (`kv_compact_freed`) separately from logical `prompt.tokens` so multi-turn chat histories longer than `n_ctx` keep hitting the slot prefix cache without re-prefilling, automatically resets for clean re-prefill if a request edits inside the compacted prefix, disables prompt-cache/checkpoint saves on compacted slots, and reports `n_kv_compacted_freed` on `/slots`.
+- **Measured on RTX 2070 (F16 KV, zero extra forward pass, `tests/test-kv-compact.cpp`):**
+  - `Gemma4-26B-A4B-Q5_K_P` (5 global layers x 2 KV heads, 6 threads): KLD `0.00631` (`97.3%` top-1, PPLx `1.012x`) at `2x`, `0.03175` (`94.5%` top-1, PPLx `1.024x`) at `4x`, `0.06960` at `8x`; multi-turn buried needle recall (7 facts outside SWA): `7/7` at `2x`, `4x`, and `8x` (`87.5%` freed; `AM-beta` `2.49 s`, `AM-full` `6.34 s`), `6/7` at `16x` (`AM-beta` `2.60 s`).
+  - `Qwen3.5-2B-Q4_K_M` (6 full-attn layers x 2 KV heads, 8 threads): `0.39-3.03 s` solve; `7/7` multi-turn recall at `2x`, `4x`, and `8x` (`AM-beta` `0.67 s`), `AM-full` beats `evict-only` on KLD at `8x` (`0.0868` vs `0.1078`) and `16x` (`0.1144` vs `0.1278`).
+- **New CLI options & env vars (`common/common.{h,cpp}`, `common/arg.cpp`):**
+  - `--kv-compact` (`LLAMA_ARG_KV_COMPACT`, default `false`)
+  - `--kv-compact-ratio <F>` (`LLAMA_ARG_KV_COMPACT_RATIO`, default `4.0`)
+  - `--kv-compact-target <N>` (`LLAMA_ARG_KV_COMPACT_TARGET`, default `0`)
+  - `--kv-compact-trigger <F>` (`LLAMA_ARG_KV_COMPACT_TRIGGER`, default `0.85`; `(0, 1]` = fraction of slot context, `> 1` = token count)
+  - `--kv-compact-mode <N>` (`LLAMA_ARG_KV_COMPACT_MODE`, default `0`: `0` = `AM-full`, `1` = `evict-only`, `2` = `AM-beta`)
+  - `--kv-compact-sink <N>` (`LLAMA_ARG_KV_COMPACT_SINK`, default `8`)
+  - `--kv-compact-recent <N>` (`LLAMA_ARG_KV_COMPACT_RECENT`, default `64`)
+  - `--kv-compact-qref <N>` (`LLAMA_ARG_KV_COMPACT_QREF`, default `256`)
+- **New C API (`include/llama.h`):**
+  - `llama_context_params::kv_compact`
+  - `struct llama_kv_compact_params`, `llama_kv_compact_default_params`, `llama_kv_compact_qref_enable`, `llama_kv_compact_qref_clear`, `llama_kv_compact_qref_clear_seq`, `llama_kv_compact_seq_used`, `llama_kv_compact_seq`
+- **Modified / added files:** `include/llama.h`, `src/CMakeLists.txt`, `src/llama-cparams.h`, `src/llama-memory.h`, `src/llama-memory.cpp`, `src/llama-model.cpp`, `src/llama-kv-cache.h`, `src/llama-kv-cache.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `src/llama-kv-compaction.h`, `src/llama-kv-compaction.cpp`, `src/llama-context.h`, `src/llama-context.cpp`, `common/common.h`, `common/common.cpp`, `common/arg.cpp`, `tools/server/server-context.cpp`, `tests/test-kv-compact.cpp`, `tests/CMakeLists.txt`.
+
+---
+
 ## Summary of New CLI Flags & C APIs
 
 | Area | New CLI Flags / Env Vars | New Public C API Symbols (`include/llama.h`) |
@@ -464,3 +522,5 @@ Supports block-level filesystem deduplication (e.g. ZFS `recordsize`, Btrfs/XFS 
 | Visual Grounding (PAI & Batched VCD) | `--vision-attn-bias`, `--vision-swa-pin`, `--vision-vcd-alpha`, `--vision-vcd-beta` (`LLAMA_ARG_VISION_*`) | `llama_context_params::{vision_attn_bias, vision_swa_pin, vision_vcd_alpha, vision_vcd_beta}` |
 | Smooth Sampling (`smooth-sampling-v1`) | `--smoothing-factor` (`LLAMA_ARG_SMOOTHING_FACTOR`), sampler `smooth` (`o`), server JSON `"smoothing_factor"` | `llama_sampler_init_smooth` |
 | GGUF Alignment & Metadata Split | `llama-quantize`: `--alignment <N>`, `--no-tensor-first-split` (stock GGUF `general.alignment` compatible) | `llama_model_quantize_params::{tensor_alignment, no_tensor_first_split}` |
+| `gguf-refine` Patches | `--load-mode dio+map`, `llama-quantize --target-tie-experts`, `llama-perplexity --tokens-file`, `GGML_CUDA_HOST_MAX_BUFFER_SIZE_MB` | `LLAMA_LOAD_MODE_DIO_MAP`, `llama_model_quantize_params::target_tie_experts` |
+| Attention Matching KV Compaction | `--kv-compact`, `--kv-compact-ratio`, `--kv-compact-target`, `--kv-compact-trigger`, `--kv-compact-mode`, `--kv-compact-sink`, `--kv-compact-recent`, `--kv-compact-qref` (`LLAMA_ARG_KV_COMPACT*`) | `llama_context_params::kv_compact`, `struct llama_kv_compact_params`, `llama_kv_compact_{default_params,qref_enable,qref_clear,qref_clear_seq,seq_used,seq}` |

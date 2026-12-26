@@ -28,16 +28,30 @@ struct llama_kv_qref_layer {
     int32_t            recent_pos    = 0;
     uint64_t           total_seen    = 0;
     std::vector<int32_t> slot_pos;        // [capacity] token pos of each recorded query
-    std::vector<float> data;              // [capacity, n_head, d_k]
+    std::vector<float>   data;            // [capacity, n_head, d_k]
+    std::vector<float>   sinks;           // [n_head] optional virtual attention sink logits
+    int32_t              bias_extent = 0; // optional relative-position bias extent (ne[0] - 1), 0 = none
+    std::vector<uint16_t> rel_bias_f16;   // [capacity, n_head, bias_extent + 1] fp16 relative bias table
+};
+
+struct llama_kv_qref_pending_bias {
+    int32_t            extent = 0;
+    int32_t            n_head = 0;
+    int32_t            n_tok  = 0;
+    std::vector<float> data;
 };
 
 struct llama_kv_qref_recorder {
-    int32_t max_qref = 0;
+    int32_t max_qref    = 0;
+    bool    cur_capture = true;
     std::vector<int32_t>      cur_pos;
     std::vector<llama_seq_id> cur_seq;
+    std::vector<uint8_t>      raw_scratch; // reused across eval_cb calls to avoid heap churn
 
     std::unordered_set<int32_t>                                                 target_layers;
     std::unordered_map<llama_seq_id, std::unordered_map<int32_t, llama_kv_qref_layer>> seq_layers;
+    std::unordered_map<llama_seq_id, uint64_t>                                  seq_decode_steps;
+    std::unordered_map<int32_t, llama_kv_qref_pending_bias>                     pending_bias;
 
     // chained user eval callback
     ggml_backend_sched_eval_callback user_cb = nullptr;

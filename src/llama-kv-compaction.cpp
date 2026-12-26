@@ -77,6 +77,14 @@ static inline float hsum256_ps(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
+static inline double hsum256_pd(__m256d v) {
+    __m128d lo = _mm256_castpd256_pd128(v);
+    __m128d hi = _mm256_extractf128_pd(v, 1);
+    __m128d s  = _mm_add_pd(lo, hi);
+    __m128d sh = _mm_unpackhi_pd(s, s);
+    return _mm_cvtsd_f64(_mm_add_sd(s, sh));
+}
+
 KVC_NOINLINE static float dot_f32_avx2(const float * a, const float * b, int32_t n) {
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
@@ -95,9 +103,66 @@ KVC_NOINLINE static float dot_f32_avx2(const float * a, const float * b, int32_t
     return s;
 }
 
-KVC_NOINLINE static void dot4_f32_avx2(
-        const float * q,
-        const float * k0, const float * k1, const float * k2, const float * k3,
+// 4 queries x 3 keys register-blocked AVX2 micro-kernel (12 accumulators + 3 K + 1 Q = 16 YMM regs)
+KVC_NOINLINE static void dot_4x3_f32_avx2(
+        const float * q0, const float * q1, const float * q2, const float * q3,
+        const float * k0, const float * k1, const float * k2,
+        int32_t n,
+        float * o0, float * o1, float * o2, float * o3) {
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps();
+    __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a22 = _mm256_setzero_ps();
+    __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps(), a32 = _mm256_setzero_ps();
+
+    int32_t d = 0;
+    for (; d + 7 < n; d += 8) {
+        __m256 kv0 = _mm256_loadu_ps(k0 + d);
+        __m256 kv1 = _mm256_loadu_ps(k1 + d);
+        __m256 kv2 = _mm256_loadu_ps(k2 + d);
+
+        __m256 qv = _mm256_loadu_ps(q0 + d);
+        a00 = _mm256_fmadd_ps(qv, kv0, a00);
+        a01 = _mm256_fmadd_ps(qv, kv1, a01);
+        a02 = _mm256_fmadd_ps(qv, kv2, a02);
+
+        qv = _mm256_loadu_ps(q1 + d);
+        a10 = _mm256_fmadd_ps(qv, kv0, a10);
+        a11 = _mm256_fmadd_ps(qv, kv1, a11);
+        a12 = _mm256_fmadd_ps(qv, kv2, a12);
+
+        qv = _mm256_loadu_ps(q2 + d);
+        a20 = _mm256_fmadd_ps(qv, kv0, a20);
+        a21 = _mm256_fmadd_ps(qv, kv1, a21);
+        a22 = _mm256_fmadd_ps(qv, kv2, a22);
+
+        qv = _mm256_loadu_ps(q3 + d);
+        a30 = _mm256_fmadd_ps(qv, kv0, a30);
+        a31 = _mm256_fmadd_ps(qv, kv1, a31);
+        a32 = _mm256_fmadd_ps(qv, kv2, a32);
+    }
+
+    float r00 = hsum256_ps(a00), r01 = hsum256_ps(a01), r02 = hsum256_ps(a02);
+    float r10 = hsum256_ps(a10), r11 = hsum256_ps(a11), r12 = hsum256_ps(a12);
+    float r20 = hsum256_ps(a20), r21 = hsum256_ps(a21), r22 = hsum256_ps(a22);
+    float r30 = hsum256_ps(a30), r31 = hsum256_ps(a31), r32 = hsum256_ps(a32);
+
+    for (; d < n; ++d) {
+        const float kv0 = k0[d], kv1 = k1[d], kv2 = k2[d];
+        r00 += q0[d] * kv0; r01 += q0[d] * kv1; r02 += q0[d] * kv2;
+        r10 += q1[d] * kv0; r11 += q1[d] * kv1; r12 += q1[d] * kv2;
+        r20 += q2[d] * kv0; r21 += q2[d] * kv1; r22 += q2[d] * kv2;
+        r30 += q3[d] * kv0; r31 += q3[d] * kv1; r32 += q3[d] * kv2;
+    }
+
+    o0[0] = r00; o0[1] = r01; o0[2] = r02;
+    o1[0] = r10; o1[1] = r11; o1[2] = r12;
+    o2[0] = r20; o2[1] = r21; o2[2] = r22;
+    o3[0] = r30; o3[1] = r31; o3[2] = r32;
+}
+
+KVC_NOINLINE static void dot_4x1_f32_avx2(
+        const float * q0, const float * q1, const float * q2, const float * q3,
+        const float * k0,
         int32_t n,
         float & o0, float & o1, float & o2, float & o3) {
     __m256 a0 = _mm256_setzero_ps();
@@ -106,24 +171,54 @@ KVC_NOINLINE static void dot4_f32_avx2(
     __m256 a3 = _mm256_setzero_ps();
     int32_t d = 0;
     for (; d + 7 < n; d += 8) {
-        __m256 qv = _mm256_loadu_ps(q + d);
-        a0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k0 + d), a0);
-        a1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k1 + d), a1);
-        a2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k2 + d), a2);
-        a3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k3 + d), a3);
+        __m256 kv = _mm256_loadu_ps(k0 + d);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), kv, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), kv, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), kv, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), kv, a3);
     }
-    float s0 = hsum256_ps(a0);
-    float s1 = hsum256_ps(a1);
-    float s2 = hsum256_ps(a2);
-    float s3 = hsum256_ps(a3);
+    float s0 = hsum256_ps(a0), s1 = hsum256_ps(a1), s2 = hsum256_ps(a2), s3 = hsum256_ps(a3);
     for (; d < n; ++d) {
-        const float qv = q[d];
-        s0 += qv * k0[d];
-        s1 += qv * k1[d];
-        s2 += qv * k2[d];
-        s3 += qv * k3[d];
+        const float kv = k0[d];
+        s0 += q0[d] * kv;
+        s1 += q1[d] * kv;
+        s2 += q2[d] * kv;
+        s3 += q3[d] * kv;
     }
     o0 = s0; o1 = s1; o2 = s2; o3 = s3;
+}
+
+KVC_NOINLINE static double dot_f64_avx2(const double * a, const double * b, int32_t n) {
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    int32_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i),     _mm256_loadu_pd(b + i),     acc0);
+        acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 4), _mm256_loadu_pd(b + i + 4), acc1);
+    }
+    for (; i + 3 < n; i += 4) {
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i), acc0);
+    }
+    double s = hsum256_pd(_mm256_add_pd(acc0, acc1));
+    for (; i < n; ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
+KVC_NOINLINE static void fmadd_f32_avx2(float * dst, const float * src, float alpha, int32_t n) {
+    __m256 av = _mm256_set1_ps(alpha);
+    int32_t i = 0;
+    for (; i + 15 < n; i += 16) {
+        _mm256_storeu_ps(dst + i,     _mm256_fmadd_ps(av, _mm256_loadu_ps(src + i),     _mm256_loadu_ps(dst + i)));
+        _mm256_storeu_ps(dst + i + 8, _mm256_fmadd_ps(av, _mm256_loadu_ps(src + i + 8), _mm256_loadu_ps(dst + i + 8)));
+    }
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(av, _mm256_loadu_ps(src + i), _mm256_loadu_ps(dst + i)));
+    }
+    for (; i < n; ++i) {
+        dst[i] += alpha * src[i];
+    }
 }
 
 KVC_NOINLINE static void fmadd_f64_avx2(double * dst, const double * src, double alpha, int32_t n) {
@@ -141,24 +236,113 @@ KVC_NOINLINE static void fmadd_f64_avx2(double * dst, const double * src, double
     }
 }
 
-KVC_NOINLINE static void fmadd_f32_to_f64_avx2(double * dst, const float * src, double alpha, int32_t n) {
-    __m256d av = _mm256_set1_pd(alpha);
-    int32_t i = 0;
-    for (; i + 7 < n; i += 8) {
-        __m256d v0 = _mm256_cvtps_pd(_mm_loadu_ps(src + i));
-        __m256d v1 = _mm256_cvtps_pd(_mm_loadu_ps(src + i + 4));
-        _mm256_storeu_pd(dst + i,     _mm256_fmadd_pd(av, v0, _mm256_loadu_pd(dst + i)));
-        _mm256_storeu_pd(dst + i + 4, _mm256_fmadd_pd(av, v1, _mm256_loadu_pd(dst + i + 4)));
+// Single-pass in-place expf(logits[k] - max_val) with sparsity skip for diff < -16.12 (< 1e-7)
+KVC_NOINLINE static double exp_sub_max_sum_avx2(float * logits, int32_t n, float max_val) {
+    const __m256 v_max     = _mm256_set1_ps(max_val);
+    const __m256 v_cut     = _mm256_set1_ps(-16.11809565f);
+    const __m256 v_min     = _mm256_set1_ps(-88.0f);
+    const __m256 v_inv_ln2 = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 v_ln2_hi  = _mm256_set1_ps(0.693145751953125f);
+    const __m256 v_ln2_lo  = _mm256_set1_ps(1.42860676533018705e-6f);
+    const __m256 v_c5      = _mm256_set1_ps(0.008333334f);
+    const __m256 v_c4      = _mm256_set1_ps(0.041666668f);
+    const __m256 v_c3      = _mm256_set1_ps(0.16666667f);
+    const __m256 v_c2      = _mm256_set1_ps(0.5f);
+    const __m256 v_one     = _mm256_set1_ps(1.0f);
+    const __m256 v_zero    = _mm256_setzero_ps();
+    const __m256i v_127    = _mm256_set1_epi32(127);
+
+    double z_tot = 0.0;
+    int32_t k = 0;
+    for (; k + 7 < n; k += 8) {
+        __m256 x   = _mm256_sub_ps(_mm256_loadu_ps(logits + k), v_max);
+        __m256 msk = _mm256_cmp_ps(x, v_cut, _CMP_GT_OQ);
+        if (_mm256_movemask_ps(msk) == 0) {
+            _mm256_storeu_ps(logits + k, v_zero);
+            continue;
+        }
+        x = _mm256_max_ps(x, v_min);
+        __m256 z = _mm256_round_ps(_mm256_mul_ps(x, v_inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256 r = _mm256_fnmadd_ps(z, v_ln2_lo, _mm256_fnmadd_ps(z, v_ln2_hi, x));
+        __m256 p = _mm256_fmadd_ps(v_c5, r, v_c4);
+        p = _mm256_fmadd_ps(p, r, v_c3);
+        p = _mm256_fmadd_ps(p, r, v_c2);
+        p = _mm256_fmadd_ps(p, r, v_one);
+        p = _mm256_fmadd_ps(p, r, v_one);
+        __m256i exp_i = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(z), v_127), 23);
+        __m256 e = _mm256_and_ps(_mm256_mul_ps(p, _mm256_castsi256_ps(exp_i)), msk);
+        _mm256_storeu_ps(logits + k, e);
+        z_tot += (double) hsum256_ps(e);
     }
-    for (; i + 3 < n; i += 4) {
-        __m256d v0 = _mm256_cvtps_pd(_mm_loadu_ps(src + i));
-        _mm256_storeu_pd(dst + i, _mm256_fmadd_pd(av, v0, _mm256_loadu_pd(dst + i)));
+    for (; k < n; ++k) {
+        const float diff = logits[k] - max_val;
+        if (diff <= -16.11809565f) {
+            logits[k] = 0.0f;
+            continue;
+        }
+        const float e = std::exp(diff);
+        logits[k] = e;
+        z_tot += (double) e;
     }
-    for (; i < n; ++i) {
-        dst[i] += alpha * (double) src[i];
-    }
+    return z_tot;
 }
 #endif
+
+static inline float dot_f32_scalar(const float * a, const float * b, int32_t n) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int32_t d = 0;
+    for (; d + 3 < n; d += 4) {
+        s0 += a[d + 0] * b[d + 0];
+        s1 += a[d + 1] * b[d + 1];
+        s2 += a[d + 2] * b[d + 2];
+        s3 += a[d + 3] * b[d + 3];
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (; d < n; ++d) {
+        s += a[d] * b[d];
+    }
+    return s;
+}
+
+static inline float dot_f32_dispatch(const float * a, const float * b, int32_t n, bool avx2) {
+#if KVC_X86_SIMD
+    if (avx2) {
+        return dot_f32_avx2(a, b, n);
+    }
+#else
+    (void) avx2;
+#endif
+    return dot_f32_scalar(a, b, n);
+}
+
+static inline double dot_f64_dispatch(const double * a, const double * b, int32_t n, bool avx2) {
+#if KVC_X86_SIMD
+    if (avx2) {
+        return dot_f64_avx2(a, b, n);
+    }
+#else
+    (void) avx2;
+#endif
+    double s = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
+static inline void fmadd_f32(float * dst, const float * src, float alpha, int32_t n, bool avx2) {
+#if KVC_X86_SIMD
+    if (avx2) {
+        fmadd_f32_avx2(dst, src, alpha, n);
+        return;
+    }
+#else
+    (void) avx2;
+#endif
+    for (int32_t i = 0; i < n; ++i) {
+        dst[i] += alpha * src[i];
+    }
+}
 
 static inline void fmadd_f64(double * dst, const double * src, double alpha, int32_t n, bool avx2) {
 #if KVC_X86_SIMD
@@ -174,18 +358,26 @@ static inline void fmadd_f64(double * dst, const double * src, double alpha, int
     }
 }
 
-static inline void fmadd_f32_to_f64(double * dst, const float * src, double alpha, int32_t n, bool avx2) {
+static inline double exp_sub_max_sum(float * logits, int32_t n, float max_val, bool avx2) {
 #if KVC_X86_SIMD
     if (avx2) {
-        fmadd_f32_to_f64_avx2(dst, src, alpha, n);
-        return;
+        return exp_sub_max_sum_avx2(logits, n, max_val);
     }
 #else
     (void) avx2;
 #endif
-    for (int32_t i = 0; i < n; ++i) {
-        dst[i] += alpha * (double) src[i];
+    double z_tot = 0.0;
+    for (int32_t k = 0; k < n; ++k) {
+        const float diff = logits[k] - max_val;
+        if (diff <= -16.11809565f) {
+            logits[k] = 0.0f;
+            continue;
+        }
+        const float e = std::exp(diff);
+        logits[k] = e;
+        z_tot += (double) e;
     }
+    return z_tot;
 }
 
 void llama_kv_qref_recorder::clear() {
@@ -197,28 +389,31 @@ void llama_kv_qref_recorder::clear() {
             kv.second.total_seen   = 0;
         }
     }
+    seq_decode_steps.clear();
+    pending_bias.clear();
 }
 
 void llama_kv_qref_recorder::clear_seq(llama_seq_id seq_id) {
     auto it = seq_layers.find(seq_id);
-    if (it == seq_layers.end()) {
-        return;
+    if (it != seq_layers.end()) {
+        for (auto & kv : it->second) {
+            kv.second.hist_count   = 0;
+            kv.second.recent_count = 0;
+            kv.second.recent_pos   = 0;
+            kv.second.total_seen   = 0;
+        }
     }
-    for (auto & kv : it->second) {
-        kv.second.hist_count   = 0;
-        kv.second.recent_count = 0;
-        kv.second.recent_pos   = 0;
-        kv.second.total_seen   = 0;
-    }
+    seq_decode_steps.erase(seq_id);
+    pending_bias.clear();
 }
 
-static bool parse_fattn_layer(const char * name, int32_t & il_out) {
-    if (!name || std::strncmp(name, "fattn-", 6) != 0) {
+static bool parse_prefixed_layer(const char * name, const char * prefix, size_t plen, int32_t & il_out) {
+    if (!name || std::strncmp(name, prefix, plen) != 0) {
         return false;
     }
     char * end = nullptr;
-    long val = std::strtol(name + 6, &end, 10);
-    if (end == name + 6 || *end != '\0' || val < 0) {
+    long val = std::strtol(name + plen, &end, 10);
+    if (end == name + plen || *end != '\0' || val < 0) {
         return false;
     }
     il_out = (int32_t) val;
@@ -232,25 +427,6 @@ static uint64_t splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-static inline float dot_f32(const float * a, const float * b, int32_t n) {
-    float s0 = 0.0f;
-    float s1 = 0.0f;
-    float s2 = 0.0f;
-    float s3 = 0.0f;
-    int32_t d = 0;
-    for (; d + 3 < n; d += 4) {
-        s0 += a[d + 0] * b[d + 0];
-        s1 += a[d + 1] * b[d + 1];
-        s2 += a[d + 2] * b[d + 2];
-        s3 += a[d + 3] * b[d + 3];
-    }
-    float s = (s0 + s1) + (s2 + s3);
-    for (; d < n; ++d) {
-        s += a[d] * b[d];
-    }
-    return s;
-}
-
 bool llama_kv_qref_recorder::eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * rec = static_cast<llama_kv_qref_recorder *>(user_data);
 
@@ -259,19 +435,35 @@ bool llama_kv_qref_recorder::eval_cb(struct ggml_tensor * t, bool ask, void * us
         user_want = rec->user_cb(t, ask, rec->user_ud);
     }
 
-    if (rec->max_qref <= 0) {
+    if (rec->max_qref <= 0 || !rec->cur_capture) {
         return user_want;
     }
 
     int32_t il = -1;
-    const bool is_target = (t->op == GGML_OP_FLASH_ATTN_EXT) && parse_fattn_layer(t->name, il) &&
-                           (rec->target_layers.empty() || rec->target_layers.count(il) > 0);
+    const bool is_fattn = (t->op == GGML_OP_FLASH_ATTN_EXT) &&
+                          parse_prefixed_layer(t->name, "fattn-", 6, il) &&
+                          (rec->target_layers.empty() || rec->target_layers.count(il) > 0);
+    const bool is_fbias = !is_fattn &&
+                          parse_prefixed_layer(t->name, "fbias-", 6, il) &&
+                          (rec->target_layers.empty() || rec->target_layers.count(il) > 0);
 
     if (ask) {
-        return user_want || is_target;
+        return user_want || is_fattn || is_fbias;
     }
 
-    if (!is_target) {
+    if (is_fbias) {
+        if (t->type == GGML_TYPE_F32 && t->buffer && t->ne[0] > 1 && t->ne[1] > 0 && t->ne[2] > 0 && ggml_is_contiguous(t)) {
+            auto & pb = rec->pending_bias[il];
+            pb.extent = (int32_t) t->ne[0] - 1;
+            pb.n_head = (int32_t) t->ne[1];
+            pb.n_tok  = (int32_t) t->ne[2];
+            pb.data.resize((size_t) t->ne[0] * t->ne[1] * t->ne[2]);
+            ggml_backend_tensor_get(t, pb.data.data(), 0, pb.data.size() * sizeof(float));
+        }
+        return true;
+    }
+
+    if (!is_fattn) {
         return user_want;
     }
 
@@ -292,16 +484,45 @@ bool llama_kv_qref_recorder::eval_cb(struct ggml_tensor * t, bool ask, void * us
     std::memcpy(&kq_scale,      (const float *) t->op_params + 0, sizeof(float));
     std::memcpy(&logit_softcap, (const float *) t->op_params + 2, sizeof(float));
 
-    // Copy stream 0 of q safely across any permute strides
+    // Reuse persistent scratch buffer across callbacks to avoid heap allocations per token
     const size_t max_off = (size_t) (d_k - 1) * q->nb[0] + (size_t) (n_tok - 1) * q->nb[1] + (size_t) (n_head - 1) * q->nb[2] + sizeof(float);
-    std::vector<uint8_t> raw(max_off);
-    ggml_backend_tensor_get(q, raw.data(), 0, max_off);
+    if (rec->raw_scratch.size() < max_off) {
+        rec->raw_scratch.resize(max_off);
+    }
+    ggml_backend_tensor_get(q, rec->raw_scratch.data(), 0, max_off);
+
+    // Optional virtual attention sink logits [n_head] (t->src[4])
+    std::vector<float> cur_sinks;
+    const ggml_tensor * sinks_t = t->src[4];
+    if (sinks_t && sinks_t->type == GGML_TYPE_F32 && sinks_t->buffer && sinks_t->ne[0] == n_head) {
+        cur_sinks.resize((size_t) n_head);
+        ggml_backend_tensor_get(sinks_t, cur_sinks.data(), 0, (size_t) n_head * sizeof(float));
+    }
+
+    // Optional relative-position bias table [extent+1, n_head, n_tok] (t->src[6] or folded fbias-<il>)
+    int32_t rel_extent = 0;
+    const float * rel_bias_src = nullptr;
+    std::vector<float> direct_bias_buf;
+    const ggml_tensor * bias_t = t->src[6];
+    if (bias_t && bias_t->type == GGML_TYPE_F32 && bias_t->buffer &&
+            bias_t->ne[0] > 1 && bias_t->ne[1] == n_head && bias_t->ne[2] >= n_tok && ggml_is_contiguous(bias_t)) {
+        rel_extent = (int32_t) bias_t->ne[0] - 1;
+        direct_bias_buf.resize((size_t) bias_t->ne[0] * n_head * n_tok);
+        ggml_backend_tensor_get(bias_t, direct_bias_buf.data(), 0, direct_bias_buf.size() * sizeof(float));
+        rel_bias_src = direct_bias_buf.data();
+    } else {
+        auto pbit = rec->pending_bias.find(il);
+        if (pbit != rec->pending_bias.end() && pbit->second.n_head == n_head && pbit->second.n_tok >= n_tok && pbit->second.extent > 0) {
+            rel_extent   = pbit->second.extent;
+            rel_bias_src = pbit->second.data.data();
+        }
+    }
 
     const int32_t fallback_pos0 = rec->cur_pos.empty() ? 0 : rec->cur_pos[0];
 
     auto ensure_layer = [&](llama_seq_id sid) -> llama_kv_qref_layer & {
         auto & dst = rec->seq_layers[sid][il];
-        if (dst.capacity != rec->max_qref || dst.n_head != n_head || dst.d_k != d_k) {
+        if (dst.capacity != rec->max_qref || dst.n_head != n_head || dst.d_k != d_k || dst.bias_extent != rel_extent) {
             dst.n_head       = n_head;
             dst.d_k          = d_k;
             dst.capacity     = rec->max_qref;
@@ -313,9 +534,18 @@ bool llama_kv_qref_recorder::eval_cb(struct ggml_tensor * t, bool ask, void * us
             dst.total_seen   = 0;
             dst.slot_pos.assign(rec->max_qref, 0);
             dst.data.assign((size_t) rec->max_qref * n_head * d_k, 0.0f);
+            dst.bias_extent  = rel_extent;
+            if (rel_extent > 0) {
+                dst.rel_bias_f16.assign((size_t) rec->max_qref * n_head * (rel_extent + 1), 0);
+            } else {
+                dst.rel_bias_f16.clear();
+            }
         }
         dst.kq_scale      = kq_scale;
         dst.logit_softcap = logit_softcap;
+        if (!cur_sinks.empty() && dst.sinks.empty()) {
+            dst.sinks = cur_sinks;
+        }
         return dst;
     };
 
@@ -326,12 +556,18 @@ bool llama_kv_qref_recorder::eval_cb(struct ggml_tensor * t, bool ask, void * us
             float * out_h = out_tok + (size_t) h * d_k;
             const size_t base = (size_t) tok * q->nb[1] + (size_t) h * q->nb[2];
             if (q->nb[0] == sizeof(float)) {
-                std::memcpy(out_h, raw.data() + base, (size_t) d_k * sizeof(float));
+                std::memcpy(out_h, rec->raw_scratch.data() + base, (size_t) d_k * sizeof(float));
             } else {
                 for (int32_t d = 0; d < d_k; ++d) {
-                    std::memcpy(&out_h[d], raw.data() + base + (size_t) d * q->nb[0], sizeof(float));
+                    std::memcpy(&out_h[d], rec->raw_scratch.data() + base + (size_t) d * q->nb[0], sizeof(float));
                 }
             }
+        }
+        if (rel_bias_src && dst.bias_extent > 0) {
+            const size_t per_tok = (size_t) n_head * (dst.bias_extent + 1);
+            ggml_fp32_to_fp16_row(rel_bias_src + (size_t) tok * per_tok,
+                    (ggml_fp16_t *) (dst.rel_bias_f16.data() + (size_t) slot * per_tok),
+                    (int64_t) per_tok);
         }
     };
 
@@ -446,15 +682,11 @@ static void solve_nnls_cd(
         int32_t M,
         double w_min,
         double w_max,
-        std::vector<double> & w) {
+        std::vector<double> & w,
+        bool avx2) {
     std::vector<double> g(M, 0.0);
     for (int32_t i = 0; i < M; ++i) {
-        double s = -b[i];
-        const double * Gi = G.data() + (size_t) i * M;
-        for (int32_t j = 0; j < M; ++j) {
-            s += Gi[j] * w[j];
-        }
-        g[i] = s;
+        g[i] = dot_f64_dispatch(G.data() + (size_t) i * M, w.data(), M, avx2) - b[i];
     }
 
     const int max_sweeps = 80;
@@ -465,49 +697,46 @@ static void solve_nnls_cd(
             if (diag <= 1e-18) {
                 continue;
             }
-            double w_new = std::clamp(w[i] - g[i] / diag, w_min, w_max);
+            const double w_new = std::clamp(w[i] - g[i] / diag, w_min, w_max);
             const double dw = w_new - w[i];
             if (std::fabs(dw) > 1e-12) {
                 w[i] = w_new;
                 max_delta = std::max(max_delta, std::fabs(dw));
-                const double * Gi = G.data() + (size_t) i * M;
-                for (int32_t j = 0; j < M; ++j) {
-                    g[j] += dw * Gi[j];
-                }
+                fmadd_f64(g.data(), G.data() + (size_t) i * M, dw, M, avx2);
             }
         }
-        if (max_delta < 1e-6) {
+        if (max_delta < 1e-3) {
             break;
         }
     }
 }
 
-static bool solve_cholesky_multi(std::vector<double> & S, std::vector<double> & B, int32_t M, int32_t D, bool avx2) {
+static bool solve_cholesky_multi_f32(std::vector<double> & S, std::vector<float> & B, int32_t M, int32_t D, bool avx2) {
     for (int32_t i = 0; i < M; ++i) {
+        double * Li = S.data() + (size_t) i * M;
         for (int32_t j = 0; j <= i; ++j) {
-            double sum = S[(size_t) i * M + j];
-            const double * Li = S.data() + (size_t) i * M;
             const double * Lj = S.data() + (size_t) j * M;
-            for (int32_t k = 0; k < j; ++k) {
-                sum -= Li[k] * Lj[k];
-            }
+            const double sum = Li[j] - dot_f64_dispatch(Li, Lj, j, avx2);
             if (i == j) {
                 if (sum <= 1e-18) {
                     return false;
                 }
-                S[(size_t) i * M + j] = std::sqrt(sum);
+                Li[j] = std::sqrt(sum);
             } else {
-                S[(size_t) i * M + j] = sum / S[(size_t) j * M + j];
+                Li[j] = sum / Lj[j];
             }
         }
     }
 
     for (int32_t i = 0; i < M; ++i) {
-        const double inv_diag = 1.0 / S[(size_t) i * M + i];
-        double * Bi = B.data() + (size_t) i * D;
+        const float inv_diag = (float) (1.0 / S[(size_t) i * M + i]);
+        float * Bi = B.data() + (size_t) i * D;
         const double * Li = S.data() + (size_t) i * M;
         for (int32_t k = 0; k < i; ++k) {
-            fmadd_f64(Bi, B.data() + (size_t) k * D, -Li[k], D, avx2);
+            const float lik = (float) Li[k];
+            if (std::fabs(lik) > 1e-8f) {
+                fmadd_f32(Bi, B.data() + (size_t) k * D, -lik, D, avx2);
+            }
         }
         for (int32_t d = 0; d < D; ++d) {
             Bi[d] *= inv_diag;
@@ -515,10 +744,13 @@ static bool solve_cholesky_multi(std::vector<double> & S, std::vector<double> & 
     }
 
     for (int32_t i = M - 1; i >= 0; --i) {
-        const double inv_diag = 1.0 / S[(size_t) i * M + i];
-        double * Bi = B.data() + (size_t) i * D;
+        const float inv_diag = (float) (1.0 / S[(size_t) i * M + i]);
+        float * Bi = B.data() + (size_t) i * D;
         for (int32_t k = i + 1; k < M; ++k) {
-            fmadd_f64(Bi, B.data() + (size_t) k * D, -S[(size_t) k * M + i], D, avx2);
+            const float lki = (float) S[(size_t) k * M + i];
+            if (std::fabs(lki) > 1e-8f) {
+                fmadd_f32(Bi, B.data() + (size_t) k * D, -lki, D, avx2);
+            }
         }
         for (int32_t d = 0; d < D; ++d) {
             Bi[d] *= inv_diag;
@@ -615,7 +847,7 @@ int32_t llama_kv_compact_run(
     }
     M_total = std::clamp<int32_t>(M_total, std::max<int32_t>(1, params.min_keep), T - 1);
 
-    const int32_t max_blk = std::max<int32_t>(64, params.max_chunk > 0 ? params.max_chunk : 512);
+    const int32_t max_blk  = std::max<int32_t>(64, params.max_chunk > 0 ? params.max_chunk : 512);
     const int32_t min_dist = std::max<int32_t>(32, n_recent);
 
     std::vector<uint32_t> cells_keep(M_total);
@@ -679,7 +911,7 @@ int32_t llama_kv_compact_run(
         std::vector<uint8_t> k_buf; // covers [c_min .. c_max]
         std::vector<uint8_t> v_buf; // covers [c_mid_min .. c_mid_max] (or full stream if v_trans)
         std::vector<std::vector<float>>   beta_out; // [n_head_kv][M_total]
-        std::vector<std::vector<int32_t>> sel_out;  // [n_head_kv][M_total] (used for side indexer sync)
+        std::vector<std::vector<int32_t>> sel_out;  // [n_head_kv][M_total]
     };
 
     std::vector<layer_work> lworks(layer_ids.size());
@@ -799,28 +1031,41 @@ int32_t llama_kv_compact_run(
                 return qrec.slot_pos[a] < qrec.slot_pos[b];
             });
 
-            const int32_t n_qtok = (int32_t) qslots.size();
-            const int32_t N_q    = n_qtok * lw.gqa;
-            const float   scale  = qrec.kq_scale > 0.0f ? qrec.kq_scale : (1.0f / std::sqrt((float) d_k));
+            const int32_t n_qtok  = (int32_t) qslots.size();
+            const int32_t N_q     = n_qtok * lw.gqa;
+            const float   scale   = qrec.kq_scale > 0.0f ? qrec.kq_scale : (1.0f / std::sqrt((float) d_k));
             const float   softcap = qrec.logit_softcap;
+            const bool    has_sinks = !qrec.sinks.empty();
+            const int32_t rel_ext   = (qrec.bias_extent > 0 && !qrec.rel_bias_f16.empty()) ? qrec.bias_extent : 0;
 
             std::vector<float>   Q((size_t) N_q * d_k);
             std::vector<int32_t> Q_pos(N_q, 0);
+            std::vector<int32_t> Q_head(N_q, 0);
+            std::vector<int32_t> Q_slot(N_q, 0);
             for (int32_t qi = 0; qi < n_qtok; ++qi) {
                 const int32_t sl = qslots[qi];
                 const float * q_tok = qrec.data.data() + (size_t) sl * lw.n_head * d_k;
                 const int32_t qp = qrec.slot_pos[sl];
                 for (int32_t g = 0; g < lw.gqa; ++g) {
-                    const int32_t h_q = h_kv * lw.gqa + g;
-                    std::memcpy(Q.data() + (size_t) (qi * lw.gqa + g) * d_k, q_tok + (size_t) h_q * d_k, (size_t) d_k * sizeof(float));
-                    Q_pos[qi * lw.gqa + g] = qp;
+                    const int32_t qidx = qi * lw.gqa + g;
+                    const int32_t h_q  = h_kv * lw.gqa + g;
+                    std::memcpy(Q.data() + (size_t) qidx * d_k, q_tok + (size_t) h_q * d_k, (size_t) d_k * sizeof(float));
+                    Q_pos[qidx]  = qp;
+                    Q_head[qidx] = h_q;
+                    Q_slot[qidx] = sl;
                 }
             }
 
-            // Dequantize all N keys (for exact full-context Z_tot) and middle T values
-            std::vector<float> K_all((size_t) N * d_k);
-            std::vector<float> beta_all(N, 0.0f);
-            for (int32_t k = 0; k < N; ++k) {
+            // Dequantize all N keys (up to max visible query pos) and optional middle T values
+            const int32_t max_qpos = N_q > 0 ? Q_pos[N_q - 1] : 0;
+            int32_t N_vis_max = 0;
+            while (N_vis_max < N && seq_cells[N_vis_max].pos <= max_qpos) {
+                N_vis_max++;
+            }
+
+            std::vector<float> K_all((size_t) N_vis_max * d_k);
+            std::vector<float> beta_all(N_vis_max, 0.0f);
+            for (int32_t k = 0; k < N_vis_max; ++k) {
                 const uint32_t c   = seq_cells[k].cell_idx;
                 const uint32_t rel = c - c_min;
                 dequant_vec(lw.k_tensor->type, lw.k_buf.data() + (size_t) rel * lw.k_row_bytes + (size_t) h_kv * lw.k_head_bytes,
@@ -851,113 +1096,164 @@ int32_t llama_kv_compact_run(
                 }
             }
 
-            // Step 1: Exact full-context causal attention probabilities P_mid [N_q, T]
-            // In-middle queries only score/match keys >= min_dist behind them to exclude local syntax noise.
+            // Step 1: L2-tiled full-context causal attention probabilities P_mid [N_q, T]
             std::vector<float>   P_mid((size_t) N_q * T, 0.0f);
             std::vector<int32_t> q_vis_mid(N_q, 0);
             std::vector<double>  score_max(T, 0.0);
             std::vector<double>  score_sum(T, 0.0);
             std::vector<int32_t> key_vis_cnt(T, 0);
-            std::vector<float>   logits_tmp(N);
 
+            std::vector<int32_t> active_q;
+            std::vector<int32_t> vis_all_arr(N_q, 0);
+            std::vector<int32_t> vis_m_arr(N_q, 0);
+            active_q.reserve(N_q);
+
+            int32_t cur_vis_all = 0;
+            int32_t cur_vis_m   = 0;
             for (int32_t q = 0; q < N_q; ++q) {
                 const int32_t qp = Q_pos[q];
                 const llama_pos vis_cut = (qp >= pos_mid_last) ? pos_mid_last : (qp - min_dist);
                 if (vis_cut < pos_mid_first) {
                     continue;
                 }
+                while (cur_vis_all < N_vis_max && seq_cells[cur_vis_all].pos <= qp) {
+                    cur_vis_all++;
+                }
+                while (cur_vis_m < T && seq_cells[mid_indices[cur_vis_m]].pos <= vis_cut) {
+                    cur_vis_m++;
+                }
+                if (cur_vis_all > 0 && cur_vis_m > 0) {
+                    vis_all_arr[q] = cur_vis_all;
+                    vis_m_arr[q]   = cur_vis_m;
+                    active_q.push_back(q);
+                }
+            }
 
-                // Count causally visible keys in [0, N)
-                int32_t vis_all = 0;
-                while (vis_all < N && seq_cells[vis_all].pos <= qp) {
-                    vis_all++;
-                }
-                if (vis_all == 0) {
-                    continue;
-                }
+            constexpr int32_t Q_STRIP = 32;
+            constexpr int32_t K_STRIP = 64;
+            const int32_t n_active = (int32_t) active_q.size();
+            std::vector<float> logits_tile((size_t) Q_STRIP * std::max(1, N_vis_max));
+            std::vector<float> rel_bias_row;
+            if (rel_ext > 0) {
+                rel_bias_row.resize((size_t) rel_ext + 1);
+            }
 
-                // Count long-range visible middle keys in [0, T)
-                int32_t vis_m = 0;
-                while (vis_m < T && seq_cells[mid_indices[vis_m]].pos <= vis_cut) {
-                    vis_m++;
-                }
-                if (vis_m == 0) {
-                    continue;
-                }
+            for (int32_t qb0 = 0; qb0 < n_active; qb0 += Q_STRIP) {
+                const int32_t n_qb    = std::min(Q_STRIP, n_active - qb0);
+                const int32_t vis_max = vis_all_arr[active_q[qb0 + n_qb - 1]];
 
-                const float * qq = Q.data() + (size_t) q * d_k;
-                double ml = -1e30;
-                int32_t k = 0;
+                // Compute Q_strip x K_strip raw dot products keeping K_strip hot in L2 cache
+                for (int32_t k0 = 0; k0 < vis_max; k0 += K_STRIP) {
+                    const int32_t k_end = std::min(k0 + K_STRIP, vis_max);
+                    int32_t r = 0;
 #if KVC_X86_SIMD
-                if (use_avx2) {
-                    for (; k + 3 < vis_all; k += 4) {
-                        float d0, d1, d2, d3;
-                        dot4_f32_avx2(qq,
-                                K_all.data() + (size_t) (k + 0) * d_k,
-                                K_all.data() + (size_t) (k + 1) * d_k,
-                                K_all.data() + (size_t) (k + 2) * d_k,
-                                K_all.data() + (size_t) (k + 3) * d_k,
-                                d_k, d0, d1, d2, d3);
-                        float ds[4] = { d0, d1, d2, d3 };
-                        for (int t = 0; t < 4; ++t) {
-                            float logit = ds[t] * scale;
-                            if (softcap > 0.0f) {
-                                logit = softcap * std::tanh(logit / softcap);
+                    if (use_avx2) {
+                        for (; r + 3 < n_qb; r += 4) {
+                            const int32_t q0i = active_q[qb0 + r + 0];
+                            const int32_t q1i = active_q[qb0 + r + 1];
+                            const int32_t q2i = active_q[qb0 + r + 2];
+                            const int32_t q3i = active_q[qb0 + r + 3];
+                            const int32_t k_lim = std::min(k_end, vis_all_arr[q3i]);
+                            if (k_lim <= k0) {
+                                continue;
                             }
-                            logit += beta_all[k + t];
-                            logits_tmp[k + t] = logit;
-                            if ((double) logit > ml) {
-                                ml = (double) logit;
+                            const float * pq0 = Q.data() + (size_t) q0i * d_k;
+                            const float * pq1 = Q.data() + (size_t) q1i * d_k;
+                            const float * pq2 = Q.data() + (size_t) q2i * d_k;
+                            const float * pq3 = Q.data() + (size_t) q3i * d_k;
+                            float * o0 = logits_tile.data() + (size_t) (r + 0) * vis_max;
+                            float * o1 = logits_tile.data() + (size_t) (r + 1) * vis_max;
+                            float * o2 = logits_tile.data() + (size_t) (r + 2) * vis_max;
+                            float * o3 = logits_tile.data() + (size_t) (r + 3) * vis_max;
+                            int32_t k = k0;
+                            for (; k + 2 < k_lim; k += 3) {
+                                dot_4x3_f32_avx2(pq0, pq1, pq2, pq3,
+                                        K_all.data() + (size_t) (k + 0) * d_k,
+                                        K_all.data() + (size_t) (k + 1) * d_k,
+                                        K_all.data() + (size_t) (k + 2) * d_k,
+                                        d_k, o0 + k, o1 + k, o2 + k, o3 + k);
+                            }
+                            for (; k < k_lim; ++k) {
+                                dot_4x1_f32_avx2(pq0, pq1, pq2, pq3,
+                                        K_all.data() + (size_t) k * d_k,
+                                        d_k, o0[k], o1[k], o2[k], o3[k]);
                             }
                         }
                     }
-                    for (; k < vis_all; ++k) {
-                        float logit = dot_f32_avx2(qq, K_all.data() + (size_t) k * d_k, d_k) * scale;
-                        if (softcap > 0.0f) {
-                            logit = softcap * std::tanh(logit / softcap);
-                        }
-                        logit += beta_all[k];
-                        logits_tmp[k] = logit;
-                        if ((double) logit > ml) {
-                            ml = (double) logit;
-                        }
-                    }
-                } else
 #endif
-                {
-                    for (; k < vis_all; ++k) {
-                        float logit = dot_f32(qq, K_all.data() + (size_t) k * d_k, d_k) * scale;
+                    for (; r < n_qb; ++r) {
+                        const int32_t qi    = active_q[qb0 + r];
+                        const int32_t k_lim = std::min(k_end, vis_all_arr[qi]);
+                        const float * qq    = Q.data() + (size_t) qi * d_k;
+                        float * out_row     = logits_tile.data() + (size_t) r * vis_max;
+                        for (int32_t k = k0; k < k_lim; ++k) {
+                            out_row[k] = dot_f32_dispatch(qq, K_all.data() + (size_t) k * d_k, d_k, use_avx2);
+                        }
+                    }
+                }
+
+                // Finalize logits, single-pass fast exp softmax, and P_mid extraction
+                for (int32_t r = 0; r < n_qb; ++r) {
+                    const int32_t q       = active_q[qb0 + r];
+                    const int32_t vis_all = vis_all_arr[q];
+                    const int32_t vis_m   = vis_m_arr[q];
+                    const int32_t qp      = Q_pos[q];
+                    float * row           = logits_tile.data() + (size_t) r * vis_max;
+
+                    if (rel_ext > 0) {
+                        const size_t stride = (size_t) rel_ext + 1;
+                        const size_t off    = ((size_t) Q_slot[q] * lw.n_head + (size_t) Q_head[q]) * stride;
+                        ggml_fp16_to_fp32_row((const ggml_fp16_t *) (qrec.rel_bias_f16.data() + off),
+                                rel_bias_row.data(), (int64_t) stride);
+                    }
+
+                    float ml = -1e30f;
+                    for (int32_t k = 0; k < vis_all; ++k) {
+                        float logit = row[k] * scale;
                         if (softcap > 0.0f) {
                             logit = softcap * std::tanh(logit / softcap);
                         }
                         logit += beta_all[k];
-                        logits_tmp[k] = logit;
-                        if ((double) logit > ml) {
-                            ml = (double) logit;
+                        if (rel_ext > 0) {
+                            const int64_t dist = (int64_t) qp - (int64_t) seq_cells[k].pos;
+                            const int32_t bidx = (dist >= 0 && dist < rel_ext) ? (int32_t) dist : rel_ext;
+                            logit += rel_bias_row[(size_t) bidx];
+                        }
+                        row[k] = logit;
+                        if (logit > ml) {
+                            ml = logit;
                         }
                     }
-                }
 
-                double z_tot = 0.0;
-                for (int32_t k = 0; k < vis_all; ++k) {
-                    z_tot += std::exp((double) logits_tmp[k] - ml);
-                }
-                const double inv_z = 1.0 / std::max(z_tot, 1e-30);
-
-                float * prow = P_mid.data() + (size_t) q * T;
-                double alpha_q = 0.0;
-                for (int32_t j = 0; j < vis_m; ++j) {
-                    const double p = std::exp((double) logits_tmp[mid_indices[j]] - ml) * inv_z;
-                    prow[j] = (float) p;
-                    alpha_q += p;
-                    if (p > score_max[j]) {
-                        score_max[j] = p;
+                    float sink_logit = 0.0f;
+                    if (has_sinks) {
+                        sink_logit = qrec.sinks[(size_t) Q_head[q]];
+                        if (sink_logit > ml) {
+                            ml = sink_logit;
+                        }
                     }
-                    score_sum[j] += p;
-                    key_vis_cnt[j]++;
-                }
-                if (alpha_q > 1e-12) {
-                    q_vis_mid[q] = vis_m;
+
+                    double z_tot = exp_sub_max_sum(row, vis_all, ml, use_avx2);
+                    if (has_sinks) {
+                        z_tot += std::exp((double) sink_logit - (double) ml);
+                    }
+                    const double inv_z = 1.0 / std::max(z_tot, 1e-30);
+
+                    float * prow = P_mid.data() + (size_t) q * T;
+                    double alpha_q = 0.0;
+                    for (int32_t j = 0; j < vis_m; ++j) {
+                        const double p = (double) row[mid_indices[j]] * inv_z;
+                        prow[j] = (float) p;
+                        alpha_q += p;
+                        if (p > score_max[j]) {
+                            score_max[j] = p;
+                        }
+                        score_sum[j] += p;
+                        key_vis_cnt[j]++;
+                    }
+                    if (alpha_q > 1e-12) {
+                        q_vis_mid[q] = vis_m;
+                    }
                 }
             }
 
@@ -984,12 +1280,15 @@ int32_t llama_kv_compact_run(
                 if (!lw.k_only && eff_mode == 0) {
                     std::memcpy(V_new.data() + (size_t) i * d_v, V_mid.data() + (size_t) sj * d_v, (size_t) d_v * sizeof(float));
                 }
-                beta_new[i] = (eff_mode != 1) ? beta_all[kj] : 0.0f;
+                beta_new[i] = (eff_mode != 1 && kj < N_vis_max) ? beta_all[kj] : 0.0f;
             }
 
             // Steps 3 & 4: Solve in blocks of <= max_blk selected keys with exact partition of [0, T)
             if (eff_mode == 0 || eff_mode == 2) {
                 const int32_t n_blk = (M_total + max_blk - 1) / max_blk;
+
+                std::vector<int32_t> nz_idx;
+                std::vector<double>  nz_val;
 
                 for (int32_t bi = 0; bi < n_blk; ++bi) {
                     const int32_t m0  = (int32_t) ((int64_t) bi * M_total / n_blk);
@@ -1002,6 +1301,8 @@ int32_t llama_kv_compact_run(
                     std::vector<double> alpha_b(N_q, 0.0);
                     std::vector<double> G((size_t) M_b * M_b, 0.0);
                     std::vector<double> b(M_b, 0.0);
+                    nz_idx.reserve(M_b);
+                    nz_val.reserve(M_b);
                     int32_t n_q_blk = 0;
 
                     for (int32_t q = 0; q < N_q; ++q) {
@@ -1022,18 +1323,27 @@ int32_t llama_kv_compact_run(
                         n_q_blk++;
 
                         double * arow = A.data() + (size_t) q * M_b;
+                        nz_idx.clear();
+                        nz_val.clear();
                         for (int32_t i = 0; i < M_b; ++i) {
                             const int32_t sj = sel[m0 + i];
-                            arow[i] = (sj < j_end) ? (double) prow[sj] : 0.0;
-                        }
-                        for (int32_t i = 0; i < M_b; ++i) {
-                            const double aqi = arow[i];
-                            if (aqi <= 1e-12) {
-                                continue;
+                            const double aqi = (sj < j_end) ? (double) prow[sj] : 0.0;
+                            arow[i] = aqi;
+                            if (aqi > 1e-6) {
+                                nz_idx.push_back(i);
+                                nz_val.push_back(aqi);
                             }
-                            b[i] += aqi * ab;
+                        }
+                        // Sparse active-index outer product exploits softmax sparsity
+                        const int32_t nnz = (int32_t) nz_idx.size();
+                        for (int32_t a = 0; a < nnz; ++a) {
+                            const int32_t i  = nz_idx[a];
+                            const double vi  = nz_val[a];
+                            b[i] += vi * ab;
                             double * Gi = G.data() + (size_t) i * M_b;
-                            fmadd_f64(Gi + i, arow + i, aqi, M_b - i, use_avx2);
+                            for (int32_t bb = a; bb < nnz; ++bb) {
+                                Gi[nz_idx[bb]] += vi * nz_val[bb];
+                            }
                         }
                     }
 
@@ -1059,22 +1369,22 @@ int32_t llama_kv_compact_run(
                     }
 
                     std::vector<double> w(M_b, 1.0);
-                    solve_nnls_cd(G, b, M_b, 1e-2, w_max, w);
+                    solve_nnls_cd(G, b, M_b, 1e-2, w_max, w, use_avx2);
 
                     std::vector<double> w_eff(M_b, 1.0);
                     for (int32_t i = 0; i < M_b; ++i) {
-                        const float b_old  = beta_all[mid_indices[sel[m0 + i]]];
+                        const int32_t kj   = mid_indices[sel[m0 + i]];
+                        const float b_old  = kj < N_vis_max ? beta_all[kj] : 0.0f;
                         const double b_tot = std::clamp((double) b_old + std::log(w[i]), -6.0, 6.0);
                         beta_new[m0 + i]   = (float) b_tot;
                         w_eff[i]           = std::exp(b_tot - (double) b_old);
                     }
 
-                    // Step 4: Weighted Ridge LS for V' (constant-V invariant, weighted by true alpha_b^2)
+                    // Step 4: Weighted Ridge LS for V' (sparse S accumulation + F32 AVX2 RHS + F64 Cholesky)
                     if (eff_mode == 0 && !lw.k_only) {
                         std::vector<double> S((size_t) M_b * M_b, 0.0);
-                        std::vector<double> RHS((size_t) M_b * d_v, 0.0);
-                        std::vector<double> crow(M_b, 0.0);
-                        std::vector<double> rrow(d_v, 0.0);
+                        std::vector<float>  RHS_f32((size_t) M_b * d_v, 0.0f);
+                        std::vector<float>  rrow(d_v, 0.0f);
 
                         for (int32_t q = 0; q < N_q; ++q) {
                             const double ab = alpha_b[q];
@@ -1083,45 +1393,55 @@ int32_t llama_kv_compact_run(
                             }
                             const double * arow = A.data() + (size_t) q * M_b;
                             double ahat = 0.0;
+                            nz_idx.clear();
+                            nz_val.clear();
                             for (int32_t i = 0; i < M_b; ++i) {
                                 const double v = arow[i] * w_eff[i];
-                                crow[i] = v;
-                                ahat += v;
+                                if (v > 1e-12) {
+                                    ahat += v;
+                                    nz_idx.push_back(i);
+                                    nz_val.push_back(v);
+                                }
                             }
                             if (ahat <= 1e-15) {
                                 continue;
                             }
                             const double sc = ab / ahat;
-                            for (int32_t i = 0; i < M_b; ++i) {
-                                crow[i] *= sc;
+                            int32_t nnz = 0;
+                            for (size_t a = 0; a < nz_idx.size(); ++a) {
+                                const double cv = nz_val[a] * sc;
+                                if (cv > 1e-6) {
+                                    nz_idx[nnz] = nz_idx[a];
+                                    nz_val[nnz] = cv;
+                                    nnz++;
+                                }
+                            }
+                            if (nnz == 0) {
+                                continue;
                             }
 
-                            std::fill(rrow.begin(), rrow.end(), 0.0);
+                            std::fill(rrow.begin(), rrow.end(), 0.0f);
                             const int32_t j_end = std::min(t1, q_vis_mid[q]);
                             const float * prow  = P_mid.data() + (size_t) q * T;
                             for (int32_t j = t0; j < j_end; ++j) {
-                                const double p = (double) prow[j];
-                                if (p <= 1e-8) {
+                                const float p = prow[j];
+                                if (p <= 1e-4f) {
                                     continue;
                                 }
-                                fmadd_f32_to_f64(rrow.data(), V_mid.data() + (size_t) j * d_v, p, d_v, use_avx2);
+                                fmadd_f32(rrow.data(), V_mid.data() + (size_t) j * d_v, p, d_v, use_avx2);
                             }
 
-                            for (int32_t i = 0; i < M_b; ++i) {
-                                const double cqi = crow[i];
-                                if (cqi <= 1e-12) {
-                                    continue;
-                                }
-                                fmadd_f32_to_f64(rrow.data(), V_new.data() + (size_t) (m0 + i) * d_v, -cqi, d_v, use_avx2);
+                            for (int32_t a = 0; a < nnz; ++a) {
+                                const int32_t i  = nz_idx[a];
+                                const double cqi = nz_val[a];
+                                fmadd_f32(rrow.data(), V_new.data() + (size_t) (m0 + i) * d_v, (float) (-cqi), d_v, use_avx2);
                                 double * Si = S.data() + (size_t) i * M_b;
-                                fmadd_f64(Si + i, crow.data() + i, cqi, M_b - i, use_avx2);
-                            }
-                            for (int32_t i = 0; i < M_b; ++i) {
-                                const double cqi = crow[i];
-                                if (cqi <= 1e-12) {
-                                    continue;
+                                for (int32_t bb = a; bb < nnz; ++bb) {
+                                    Si[nz_idx[bb]] += cqi * nz_val[bb];
                                 }
-                                fmadd_f64(RHS.data() + (size_t) i * d_v, rrow.data(), cqi, d_v, use_avx2);
+                            }
+                            for (int32_t a = 0; a < nnz; ++a) {
+                                fmadd_f32(RHS_f32.data() + (size_t) nz_idx[a] * d_v, rrow.data(), (float) nz_val[a], d_v, use_avx2);
                             }
                         }
 
@@ -1139,13 +1459,11 @@ int32_t llama_kv_compact_run(
                             }
                         }
 
-                        if (solve_cholesky_multi(S, RHS, M_b, d_v, use_avx2)) {
+                        if (solve_cholesky_multi_f32(S, RHS_f32, M_b, d_v, use_avx2)) {
                             for (int32_t i = 0; i < M_b; ++i) {
                                 float * vd = V_new.data() + (size_t) (m0 + i) * d_v;
-                                const double * dv = RHS.data() + (size_t) i * d_v;
-                                for (int32_t d = 0; d < d_v; ++d) {
-                                    vd[d] += (float) dv[d];
-                                }
+                                const float * dv = RHS_f32.data() + (size_t) i * d_v;
+                                fmadd_f32(vd, dv, 1.0f, d_v, use_avx2);
                             }
                         }
                     }
@@ -1268,6 +1586,24 @@ int32_t llama_kv_compact_run(
     if (cells.seq_has_mm(seq_id)) {
         for (int32_t i = 0; i < M_total; ++i) {
             cells.mm_set(cells_keep[i], 0);
+        }
+    }
+
+    // On NoPE relative-position models (e.g. Inkling2), update each compacted cell's pos to the
+    // median surviving source position so relative-distance buckets remain representative.
+    if (hparams.n_relative > 0 && !jobs.empty()) {
+        std::vector<llama_pos> pos_samples;
+        pos_samples.reserve(jobs.size());
+        for (int32_t i = 0; i < M_total; ++i) {
+            pos_samples.clear();
+            for (const auto & lw : lworks) {
+                for (int32_t h_kv = 0; h_kv < lw.n_head_kv; ++h_kv) {
+                    pos_samples.push_back(seq_cells[mid_indices[lw.sel_out[h_kv][i]]].pos);
+                }
+            }
+            const size_t mid_k = pos_samples.size() / 2;
+            std::nth_element(pos_samples.begin(), pos_samples.begin() + mid_k, pos_samples.end());
+            cells.pos_replace(cells_keep[i], pos_samples[mid_k]);
         }
     }
 

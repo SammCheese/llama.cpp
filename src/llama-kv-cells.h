@@ -737,6 +737,20 @@ public:
         has_shift = true;
     }
 
+    // replace pos[i] without flagging a RoPE shift (used by KV compaction on NoPE relative-bias models)
+    void pos_replace(uint32_t i, llama_pos p_new) {
+        assert(i < pos.size());
+        assert(pos[i] != -1);
+
+        if (pos[i] == p_new) {
+            return;
+        }
+
+        seq_pos_rm(i);
+        pos[i] = p_new;
+        seq_pos_add(i);
+    }
+
 private:
     bool has_shift = false;
 

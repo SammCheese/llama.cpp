@@ -2607,6 +2607,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             kv_qref_rec->cur_seq[i] = (ubatch.seq_id && ubatch.seq_id[i]) ? ubatch.seq_id[i][0] : 0;
         }
+        if (ubatch.n_tokens == 1) {
+            const uint64_t step = kv_qref_rec->seq_decode_steps[kv_qref_rec->cur_seq[0]]++;
+            kv_qref_rec->cur_capture = (step < 16) || ((step & 7ull) == 0);
+        } else {
+            kv_qref_rec->cur_capture = true;
+        }
+        kv_qref_rec->pending_bias.clear();
     }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2747,6 +2754,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    // Detach eval_cb on non-capture decode steps so ggml_backend_sched keeps async weight DMA overlap and CUDA graphs
+    if (kv_qref_rec && kv_qref_rec->max_qref > 0 && cparams.cb_eval == llama_kv_qref_recorder::eval_cb) {
+        if (kv_qref_rec->cur_capture) {
+            ggml_backend_sched_set_eval_callback(sched.get(), llama_kv_qref_recorder::eval_cb, kv_qref_rec.get());
+        } else {
+            ggml_backend_sched_set_eval_callback(sched.get(), kv_qref_rec->user_cb, kv_qref_rec->user_ud);
+        }
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);

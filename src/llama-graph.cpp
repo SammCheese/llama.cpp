@@ -3570,7 +3570,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             GGML_ASSERT(kv_rows == nullptr);
             ggml_tensor * kq_mask_f32 = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
             ggml_tensor * mask_rep    = ggml_repeat_4d(ctx0, kq_mask_f32, kq_mask->ne[0], kq_mask->ne[1], q->ne[2], kq_mask->ne[3]);
-            kq_mask = ggml_cast(ctx0, ggml_add(ctx0, mask_rep, kv_bias), GGML_TYPE_F16);
+            ggml_tensor * mask_tot    = ggml_add(ctx0, mask_rep, kv_bias);
+            if (bias && bias_idxs) {
+                ggml_format_name(bias, "fbias-%d", il);
+                ggml_tensor * bias_table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+                ggml_tensor * bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
+                bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+                bias_dense = ggml_permute(ctx0, bias_dense, 2, 0, 1, 3);
+                mask_tot   = ggml_add(ctx0, mask_tot, bias_dense);
+                bias       = nullptr;
+                bias_idxs  = nullptr;
+            }
+            kq_mask = ggml_cast(ctx0, mask_tot, GGML_TYPE_F16);
         }
 
         if (kv_rows) {

@@ -306,13 +306,14 @@ static __global__ void cache_assign(
 
         // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
         int n_keep = 0;
+        const bool cache_full = *st.n_filled == st.n_slots;
         if (carry != nullptr) {
-            const uint64_t acc = (uint64_t) n*(*st.n_filled == st.n_slots ? share_q : 0) + (uint32_t) carry[il];
+            const uint64_t acc = (uint64_t) n*(cache_full ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
             n_keep    = (int) min(acc >> 16, (uint64_t) n);
         }
-        if (n_keep > 0) {
-            // the misses with the lowest CRF, all the misses are used at the same clock
+        if (carry != nullptr && cache_full && n > 0) {
+            // sort misses by ascending CRF so lowest-CRF misses stay on CPU and one-hit wonders do not evict warm slots
             const float * crf = st.crf + (int64_t) il*st.n_expert;
             for (int i = 1; i < n; ++i) {
                 const int32_t k = s_miss[i];
@@ -327,6 +328,12 @@ static __global__ void cache_assign(
                 }
                 s_miss[j] = k;
             }
+            // TinyLFU admission: keep brand-new cold misses (CRF == 1.0) on CPU instead of evicting a warm slot
+            while (n_keep < n && crf[s_uniq[s_miss[n_keep]]] <= 1.0001f) {
+                n_keep++;
+            }
+        }
+        if (n_keep > 0) {
             // each gets one of the n_zero slots after the cached ones that its tokens do not use yet, a miss that gets none is copied
             const int n_used = n_ids/n_tokens;
             uint64_t token_zero[CUDA_CACHE_SHARE_MAX_TOKENS] = { 0 };

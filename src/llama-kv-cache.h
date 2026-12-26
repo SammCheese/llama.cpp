@@ -513,6 +513,7 @@ public:
 
     bool     is_compact_k_eq_v() const { return kv->is_compact_k_eq_v(); }
     uint32_t get_n_rot_k_eq_v()  const { return kv->get_n_rot_k_eq_v(); }
+    bool     has_any_kq_bias()   const { return kv->has_any_kq_bias(); }
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;

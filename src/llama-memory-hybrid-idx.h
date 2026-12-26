@@ -104,7 +104,15 @@ public:
 
     // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
     bool kpool_reserve_stale() const { return kpool_stale; }
-    void kpool_reserve_done() { kpool_stale = false; }
+    void kpool_reserve_done();
+
+    // Compact pooled-key storage [idx_dim, n_pool_cap] per indexer layer when indexer_kpool > 0.
+    ggml_tensor * get_kpool_storage(int32_t il) const;
+    uint32_t      get_kpool_cap() const { return kpool_cap; }
+    void          kpool_gc_slots(const kpool_layout & lay, size_t need_free);
+    int32_t       kpool_get_or_alloc_slot(int64_t rep_gcell);
+    int32_t       kpool_get_slot(int64_t rep_gcell) const;
+    int32_t       kpool_peek_free_slot(size_t offset) const;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -153,6 +161,24 @@ private:
 
     bool kpool_shared = false; // kpool_n_max() is per sequence
     bool kpool_stale  = false;
+
+    // compact pooled-key storage and slot table (only when mem_idx && indexer_kpool > 0)
+    void kpool_alloc_storage(uint32_t cap);
+    void kpool_reset_slots();
+
+    bool     kpool_no_alloc = false;
+    uint32_t kpool_cap      = 0;
+    std::vector<ggml_context_ptr>        kpool_ctxs;
+    std::vector<ggml_backend_buffer_ptr> kpool_bufs;
+    std::vector<ggml_tensor *>           kpool_tensors; // [n_layer], nullptr for non-idx layers
+    std::map<ggml_backend_buffer_type_t, size_t> kpool_mem_breakdown;
+
+    std::vector<int32_t>  kpool_rep_to_slot; // [n_cells], -1 if unassigned
+    std::vector<int32_t>  kpool_slot_to_rep; // [kpool_cap], -1 if free
+    std::vector<int32_t>  kpool_free_slots;  // stack of free slots in [0, kpool_cap - 1)
+    std::vector<uint32_t> kpool_live_gen;    // [n_cells] scratch for GC
+    uint32_t              kpool_gc_gen = 0;
+    bool                  kpool_need_gc = false;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -166,7 +192,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * pooled);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;

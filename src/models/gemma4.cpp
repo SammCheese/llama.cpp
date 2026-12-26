@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-mmap.h"
 #include "llama-impl.h"
 #include "llama-kv-cache-iswa.h"
 
@@ -1044,6 +1045,33 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
+        if (emb != nullptr || emb0 != nullptr) {
+            const int32_t padding = 0;
+            const int32_t * ids   = ubatch->token ? ubatch->token : &padding;
+            const size_t n_rows   = ubatch->token ? (size_t) ubatch->n_tokens : 1u;
+            ggml_tensor * target  = ubatch->token ? emb : emb0;
+            const int64_t row_dim = ple->ne[0];
+
+            emb_buf.resize(n_rows * (size_t) row_dim);
+            bool ok = model.ple_row_reader &&
+                model.ple_row_reader->gather_f32(ids, n_rows, ple->type, row_dim, emb_buf.data());
+            if (!ok) {
+                const auto * base = (const uint8_t *) ple->data;
+                ggml_to_float_t to_float = ggml_get_type_traits(ple->type)->to_float;
+                for (size_t i = 0; i < n_rows; ++i) {
+                    const uint8_t * raw = base + (size_t) ids[i] * ple->nb[1];
+                    float * dst = emb_buf.data() + i * (size_t) row_dim;
+                    if (ple->type == GGML_TYPE_F32) {
+                        std::memcpy(dst, raw, (size_t) row_dim * sizeof(float));
+                    } else {
+                        to_float(raw, dst, row_dim);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(target, emb_buf.data(), 0, emb_buf.size() * sizeof(float));
+            return;
+        }
+
         const bool prefetch = model.can_prefetch.count(ple);
 
         if (ubatch->token) {
@@ -1062,11 +1090,17 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
+        if (emb != nullptr || emb0 != nullptr) {
+            return params.ubatch.token ? (emb && emb->ne[1] == params.ubatch.n_tokens) : (emb == nullptr && emb0 != nullptr);
+        }
         return params.ubatch.token ? tokens && tokens->ne[0] == params.ubatch.n_tokens : tokens == nullptr;
     }
 
     ggml_tensor * tokens = nullptr;
     ggml_tensor * token0 = nullptr;
+    ggml_tensor * emb    = nullptr;
+    ggml_tensor * emb0   = nullptr;
+    std::vector<float> emb_buf;
 
     const llama_model & model;
 };
@@ -1075,27 +1109,40 @@ public:
 // output shape: [n_embd_per_layer, n_layer, n_tokens]
 ggml_tensor * llama_model_gemma4::graph::build_inp_per_layer() {
     auto inp = std::make_unique<llm_graph_input_gemma4_ple>(model);
+    const bool use_ple_reader = model.ple_row_reader && model.ple_row_reader->ok();
 
     ggml_tensor * inp_per_layer;
     // mixed ubatch: embd rows have token id 0, same padding row as below
     // TODO: use ggml_build_forward_select
     if (ubatch.token) {
-        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
-        ggml_set_input(inp->tokens);
-        res->t_inp_tokens = inp->tokens;
+        if (use_ple_reader) {
+            inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.per_layer_tok_embd->ne[0], ubatch.n_tokens);
+            ggml_set_input(inp->emb);
+            inp_per_layer = inp->emb;
+        } else {
+            inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            ggml_set_input(inp->tokens);
+            res->t_inp_tokens = inp->tokens;
 
-        inp_per_layer = ggml_get_rows(ctx0, model.per_layer_tok_embd, inp->tokens);
+            inp_per_layer = ggml_get_rows(ctx0, model.per_layer_tok_embd, inp->tokens);
+        }
         cb(inp_per_layer, "inp_per_layer_selected", -1);
     } else {
         // Multimodal embedding path: use padding token (ID=0) embedding
         // TODO: verify if this is the correct behavior in transformers implementation
 
         // [TAG_GEMMA4_IMG_PADDING]
-        inp->token0 = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
-        ggml_set_input(inp->token0);
-        res->t_inp_tokens = inp->token0;
+        if (use_ple_reader) {
+            inp->emb0 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.per_layer_tok_embd->ne[0], 1);
+            ggml_set_input(inp->emb0);
+            inp_per_layer = inp->emb0;
+        } else {
+            inp->token0 = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+            ggml_set_input(inp->token0);
+            res->t_inp_tokens = inp->token0;
 
-        inp_per_layer = ggml_get_rows(ctx0, model.per_layer_tok_embd, inp->token0);
+            inp_per_layer = ggml_get_rows(ctx0, model.per_layer_tok_embd, inp->token0);
+        }
         cb(inp_per_layer, "inp_per_layer_multimodal", -1);
     }
     res->add_input(std::move(inp));

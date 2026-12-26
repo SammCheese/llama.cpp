@@ -65,10 +65,136 @@ static common_speculative_output_limits server_output_limits(const common_params
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
-    result.total   = std::max<int32_t>(1, result.total);
-    result.per_seq = std::max<int32_t>(1, result.per_seq);
+    const int32_t beam_min_out = params.mtp_beam_width > 1
+        ? std::max<int32_t>(params.mtp_beam_width, params.mtp_beam_depth + 1)
+        : 0;
+    result.total   = std::max<int32_t>(1, std::max<int32_t>(result.total,   beam_min_out));
+    result.per_seq = std::max<int32_t>(1, std::max<int32_t>(result.per_seq, beam_min_out));
     return result;
 }
+
+namespace {
+
+struct server_mtp_beam_cand {
+    llama_token id    = 0;
+    float       logit = 0.0f;
+    float       log_p = 0.0f;
+    float       prob  = 0.0f;
+};
+
+static float server_mtp_analyze_logits_beam(
+        const float * logits,
+        int32_t       n_vocab,
+        int32_t       max_w,
+        float         min_p_rel,
+        std::vector<server_mtp_beam_cand> & out_cands) {
+    out_cands.clear();
+    float max_l = logits[0];
+    for (int32_t i = 1; i < n_vocab; ++i) {
+        if (logits[i] > max_l) {
+            max_l = logits[i];
+        }
+    }
+    double sum_exp = 0.0;
+    std::vector<std::pair<float, llama_token>> near_top;
+    near_top.reserve(64);
+    const float cut_sum = max_l - 16.0f;
+    const float cut_top = max_l - 12.0f;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (v >= cut_sum) {
+            sum_exp += std::exp((double) (v - max_l));
+            if (v >= cut_top) {
+                near_top.push_back({ v, (llama_token) i });
+            }
+        }
+    }
+    const float lse = max_l + (float) std::log(std::max(sum_exp, 1e-30));
+    std::sort(near_top.begin(), near_top.end(), [](const auto & a, const auto & b) {
+        return a.first > b.first;
+    });
+
+    double entropy = 0.0;
+    const size_t n_ent = std::min<size_t>(near_top.size(), 64);
+    for (size_t i = 0; i < n_ent; ++i) {
+        const double lp = (double) (near_top[i].first - lse);
+        const double p  = std::exp(lp);
+        if (p > 1e-12) {
+            entropy -= p * lp;
+        }
+    }
+
+    if (!near_top.empty()) {
+        const float p0 = std::exp(near_top[0].first - lse);
+        const float thresh = min_p_rel * p0;
+        for (size_t i = 0; i < near_top.size() && (int32_t) out_cands.size() < max_w; ++i) {
+            const float lp = near_top[i].first - lse;
+            const float p  = std::exp(lp);
+            if (i == 0 || p >= thresh) {
+                out_cands.push_back({ near_top[i].second, near_top[i].first, lp, p });
+            }
+        }
+    }
+    return (float) entropy;
+}
+
+static float server_mtp_exact_log_prob(const float * logits, int32_t n_vocab, llama_token tok) {
+    float max_l = logits[0];
+    for (int32_t i = 1; i < n_vocab; ++i) {
+        if (logits[i] > max_l) {
+            max_l = logits[i];
+        }
+    }
+    double sum_exp = 0.0;
+    const float cut = max_l - 16.0f;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        if (logits[i] >= cut) {
+            sum_exp += std::exp((double) (logits[i] - max_l));
+        }
+    }
+    return logits[tok] - (max_l + (float) std::log(std::max(sum_exp, 1e-30)));
+}
+
+static llama_token server_mtp_best_draft_token(llama_context * ctx_dft, int32_t row, int32_t n_vocab) {
+    const uint32_t n_cand = llama_get_sampled_candidates_count_ith(ctx_dft, row);
+    const uint32_t n_lgt  = llama_get_sampled_logits_count_ith(ctx_dft, row);
+    if (n_cand > 0 && n_lgt == n_cand) {
+        const llama_token * cands = llama_get_sampled_candidates_ith(ctx_dft, row);
+        const float       * lgts  = llama_get_sampled_logits_ith(ctx_dft, row);
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < n_cand; ++i) {
+            if (lgts[i] > lgts[best]) {
+                best = i;
+            }
+        }
+        return cands[best];
+    }
+    const float * logits = llama_get_logits_ith(ctx_dft, row);
+    int32_t best = 0;
+    float best_v = logits[0];
+    for (int32_t i = 1; i < n_vocab; ++i) {
+        if (logits[i] > best_v) {
+            best_v = logits[i];
+            best   = i;
+        }
+    }
+    return (llama_token) best;
+}
+
+static bool server_mtp_read_h_nextn(llama_context * ctx_tgt, int32_t idx, int32_t n_embd_nextn, std::vector<float> & out_h) {
+    out_h.resize((size_t) n_embd_nextn);
+    if (llama_get_embeddings_nextn_rows(ctx_tgt, idx, 1, out_h.data())) {
+        return true;
+    }
+    const float * p = llama_get_embeddings_nextn_ith(ctx_tgt, idx);
+    if (p != nullptr) {
+        std::memcpy(out_h.data(), p, (size_t) n_embd_nextn * sizeof(float));
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
@@ -380,6 +506,8 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
+    uint64_t n_mtp_beam_triggers  = 0;
+    uint64_t n_mtp_beam_overrides = 0;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -589,6 +717,8 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        n_mtp_beam_triggers  = 0;
+        n_mtp_beam_overrides = 0;
 
         n_predict_max = -1;
 
@@ -967,6 +1097,13 @@ struct server_slot {
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
 
+        if (n_mtp_beam_triggers > 0) {
+            SLT_INF(*this,
+                    "        mtp_beam = triggers=%" PRIu64 " overrides=%" PRIu64 " (%.1f%%)\n",
+                    n_mtp_beam_triggers, n_mtp_beam_overrides,
+                    100.0 * (double) n_mtp_beam_overrides / (double) n_mtp_beam_triggers);
+        }
+
         common_speculative_print_stats(spec);
     }
 
@@ -1231,6 +1368,11 @@ private:
     bool share_prompt_exact = false;
 
     common_speculative_ptr spec;
+
+    bool mtp_beam_ready    = false;
+    bool mtp_is_mem_shared = false;
+    common_batch batch_beam_dft;
+    common_batch batch_beam_tgt;
 
     bool add_bos_token = true;
 
@@ -1685,6 +1827,34 @@ private:
             spec_init.reset();
             ctx_dft   = nullptr;
             model_dft = nullptr;
+        }
+
+        mtp_beam_ready    = false;
+        mtp_is_mem_shared = false;
+        if (params_base.mtp_beam_width >= 2) {
+            const bool has_mtp = spec && ctx_dft != nullptr &&
+                std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+            const bool is_shared = ctx_dft && llama_get_ctx_other(ctx_dft) == ctx_tgt;
+            const bool chain_heads = ctx_dft && !is_shared &&
+                llama_model_n_layer_nextn(llama_get_model(ctx_dft)) > 1;
+            const bool seq_rm_ok =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                 params_base.mtp_beam_depth <= (int32_t) llama_n_rs_seq(ctx_tgt));
+
+            if (has_mtp && !chain_heads && seq_rm_ok) {
+                mtp_beam_ready    = true;
+                mtp_is_mem_shared = is_shared;
+                batch_beam_dft    = common_batch(ctx_dft);
+                batch_beam_tgt    = common_batch(ctx_tgt);
+                SRV_INF("mtp-beam enabled: width=%d depth=%d entropy=%.2f min_p=%.2f (shared_mem=%s)\n",
+                        params_base.mtp_beam_width, params_base.mtp_beam_depth,
+                        params_base.mtp_beam_entropy, params_base.mtp_beam_min_p,
+                        mtp_is_mem_shared ? "yes" : "no");
+            } else {
+                SRV_WRN("%s", "mtp-beam disabled: requires --spec-type draft-mtp with non-chained MTP head and partial/RS seq_rm support\n");
+            }
         }
 
         if (!spec && params_base.speculative.has_synth()) {
@@ -4417,7 +4587,7 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
-                        const bool spec_reject = slot.use_spec_rejection();
+                        const bool spec_reject = slot.use_spec_rejection() && !mtp_beam_ready;
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -5598,6 +5768,78 @@ private:
             slot.print_timings_tg();
         });
 
+        auto commit_spec_tokens = [&](server_slot & slot, size_t n_draft, const std::vector<int32_t> & spec_i_batch, llama_tokens ids) {
+            size_t n_accepted = ids.size() - 1;
+            if (slot.spec_is_replay && n_accepted > 0) {
+                n_accepted--;
+            }
+            slot.spec_is_replay = false;
+
+            slot.stats.update_gen_last();
+
+            // update how many tokens out of those tested were accepted
+            slot.stats.n_draft_accepted += n_accepted;
+            slot.stats.n_draft_verif_steps += 1;
+
+            auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+            if (n_accepted_per_pos.empty()) {
+                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
+            }
+            for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                n_accepted_per_pos[i]++;
+            }
+
+            // add accepted tokens to the prompt
+            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+
+            slot.sampled = ids.back(); // last accepted token
+            SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+
+            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+            for (size_t i = 0; i < ids.size(); ++i) {
+                completion_token_output result;
+
+                result.tok          = ids[i];
+                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                result.prob         = 1.0f; // set later
+
+                // post_sampling_probs is not supported with speculative decoding
+                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs && i < spec_i_batch.size()) {
+                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
+                }
+
+                slot.stats.n_gen += 1;
+
+                if (!process_token(result, slot)) {
+                    slot.print_timings();
+                    send_final_response(slot);
+                    slot.release();
+
+                    return;
+                }
+            }
+
+            slot.print_timings_tg();
+
+            SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+        };
+
+        struct pending_mtp_beam {
+            server_slot * slot    = nullptr;
+            size_t        n_draft = 0;
+            int32_t       m       = 0;
+            llama_pos     pos_fork = 0;
+            llama_tokens  accepted;
+            std::vector<server_mtp_beam_cand> cands;
+            std::vector<float>                h_fork;
+        };
+        std::vector<pending_mtp_beam> pending_beams;
+
+        const int32_t n_vocab_tgt  = llama_vocab_n_tokens(vocab);
+        const int32_t n_embd_nextn = mtp_beam_ready ? llama_model_n_embd_nextn(model_tgt) : 0;
+
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
@@ -5624,6 +5866,15 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                const bool slot_use_beam = mtp_beam_ready && !use_ckpt_tgt &&
+                    synth_probs.empty() && !slot.spec_is_replay &&
+                    slot.task->params.sampling.n_probs == 0;
+
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
@@ -5632,6 +5883,40 @@ private:
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                } else if (slot_use_beam) {
+                    std::vector<server_mtp_beam_cand> cands;
+                    const int32_t n_steps = (int32_t) n_draft + 1;
+                    const llama_pos pos_base = slot.prompt.tokens.pos_next() - 1 - (llama_pos) n_draft;
+
+                    for (int32_t m = 0; m < n_steps; ++m) {
+                        const float * logits_m = llama_get_logits_ith(slot.ctx_tgt, spec_i_batch[m]);
+                        const float ent = server_mtp_analyze_logits_beam(
+                                logits_m, n_vocab_tgt, params_base.mtp_beam_width, params_base.mtp_beam_min_p, cands);
+
+                        const llama_pos pos_fork = pos_base + m;
+                        const bool room_for_beam = pos_fork + 1 + params_base.mtp_beam_depth < slot.n_ctx;
+
+                        if (ent >= params_base.mtp_beam_entropy && cands.size() >= 2 && room_for_beam) {
+                            std::vector<float> h_fork;
+                            if (server_mtp_read_h_nextn(slot.ctx_tgt, spec_i_batch[m], n_embd_nextn, h_fork)) {
+                                // capture pending_h for slot.id before phase 2 overwrites ctx_tgt nextn device rows
+                                common_speculative_accept(spec.get(), slot.id, (uint16_t) m);
+                                slot.spec_draft.clear();
+                                pending_beams.push_back({
+                                    &slot, n_draft, m, pos_fork,
+                                    std::move(accepted), std::move(cands), std::move(h_fork),
+                                });
+                                return;
+                            }
+                        }
+
+                        const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[m]);
+                        common_sampler_accept(slot.smpl.get(), id, true);
+                        accepted.push_back(id);
+                        if (m == (int32_t) n_draft || id != slot.spec_draft[m]) {
+                            break;
+                        }
+                    }
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
@@ -5641,11 +5926,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5686,64 +5966,117 @@ private:
                 slot.spec_draft = std::move(accepted);
             }
 
-            const auto ids = std::move(slot.spec_draft);
-
-            size_t n_accepted = ids.size() - 1;
-            if (slot.spec_is_replay && n_accepted > 0) {
-                n_accepted--;
-            }
-            slot.spec_is_replay = false;
-
-            slot.stats.update_gen_last();
-
-            // update how many tokens out of those tested were accepted
-            slot.stats.n_draft_accepted += n_accepted;
-            slot.stats.n_draft_verif_steps += 1;
-
-            auto & n_accepted_per_pos = slot.n_accepted_per_pos;
-            if (n_accepted_per_pos.empty()) {
-                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
-            }
-            for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
-                n_accepted_per_pos[i]++;
-            }
-
-            // add accepted tokens to the prompt
-            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
-            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
-
-            slot.sampled = ids.back(); // last accepted token
-            SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
-
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-
-            for (size_t i = 0; i < ids.size(); ++i) {
-                completion_token_output result;
-
-                result.tok          = ids[i];
-                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-                result.prob         = 1.0f; // set later
-
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
-                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
-                }
-
-                slot.stats.n_gen += 1;
-
-                if (!process_token(result, slot)) {
-                    slot.print_timings();
-                    send_final_response(slot);
-                    slot.release();
-
-                    return;
-                }
-            }
-
-            slot.print_timings_tg();
-
-            SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+            commit_spec_tokens(slot, n_draft, spec_i_batch, std::move(slot.spec_draft));
         });
+
+        // phase 2: execute entropy-gated MTP lookahead mini-beam after all slots have read ctx_tgt
+        for (auto & pb : pending_beams) {
+            server_slot & slot = *pb.slot;
+            slot.n_mtp_beam_triggers++;
+
+            slot.mem.seq_rm(slot.id, pb.pos_fork + 1, -1);
+            if (!mtp_is_mem_shared) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, pb.pos_fork + 1, -1);
+            }
+
+            // hybrid/recurrent contexts cannot roll back a whole branch via RS alone;
+            // snapshot the partial (recurrent) state at pos_fork once and restore it between branches
+            const bool beam_need_ckpt = ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+            common_prompt_checkpoint beam_ckpt;
+            if (beam_need_ckpt) {
+                beam_ckpt.update_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                if (pb.m < (int32_t) pb.n_draft) {
+                    // state_write resets rs_idx on the live cell, so load back the rolled-back state before branch 0
+                    GGML_ASSERT(beam_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                }
+            }
+
+            const int32_t w_act = (int32_t) pb.cands.size();
+            const int32_t depth = params_base.mtp_beam_depth;
+            std::vector<llama_tokens> cont(w_act);
+            std::vector<std::vector<float>> h_cur(w_act, pb.h_fork);
+            std::vector<bool> alive(w_act, true);
+            for (int32_t w = 0; w < w_act; ++w) {
+                if (llama_vocab_is_eog(vocab, pb.cands[w].id)) {
+                    alive[w] = false;
+                }
+            }
+
+            for (int32_t w = 0; w < w_act; ++w) {
+                if (!alive[w]) {
+                    continue;
+                }
+                for (int32_t d = 0; d < depth && alive[w]; ++d) {
+                    batch_beam_dft.clear();
+                    const llama_token tok = (d == 0) ? pb.cands[w].id : cont[w].back();
+                    const llama_pos pos_dft = mtp_is_mem_shared ? (pb.pos_fork + 1) : (pb.pos_fork + 1 + d);
+                    const int32_t idx = batch_beam_dft.add(tok, pos_dft, slot.id, true);
+                    batch_beam_dft.set_embd_state(idx, { h_cur[w].data(), 1, (size_t) n_embd_nextn });
+                    if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_beam_dft.get()) != 0) {
+                        alive[w] = false;
+                        break;
+                    }
+                    const llama_token next_tok = server_mtp_best_draft_token(ctx_dft, 0, n_vocab_tgt);
+                    cont[w].push_back(next_tok);
+                    if (llama_vocab_is_eog(vocab, next_tok)) {
+                        alive[w] = false;
+                    } else if (d + 1 < depth) {
+                        const float * hn = llama_get_embeddings_nextn_ith(ctx_dft, 0);
+                        if (hn) {
+                            h_cur[w].assign(hn, hn + n_embd_nextn);
+                        } else {
+                            alive[w] = false;
+                        }
+                    }
+                }
+                if (!mtp_is_mem_shared) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, pb.pos_fork + 1, -1);
+                }
+            }
+
+            int32_t best_w = 0;
+            float best_score = -1e30f;
+            for (int32_t w = 0; w < w_act; ++w) {
+                double total_lp = pb.cands[w].log_p;
+                int32_t n_toks_scored = 1;
+                if (!cont[w].empty()) {
+                    batch_beam_tgt.clear();
+                    batch_beam_tgt.add(pb.cands[w].id, pb.pos_fork + 1, slot.id, true);
+                    for (size_t t = 0; t + 1 < cont[w].size(); ++t) {
+                        batch_beam_tgt.add(cont[w][t], pb.pos_fork + 2 + (llama_pos) t, slot.id, true);
+                    }
+                    if (llama_process(slot.ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_beam_tgt.get()) == 0) {
+                        for (size_t t = 0; t < cont[w].size(); ++t) {
+                            const float * vl = llama_get_logits_ith(slot.ctx_tgt, (int32_t) t);
+                            total_lp += server_mtp_exact_log_prob(vl, n_vocab_tgt, cont[w][t]);
+                            n_toks_scored++;
+                        }
+                    }
+                    if (beam_need_ckpt) {
+                        GGML_ASSERT(beam_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    }
+                    slot.mem.seq_rm(slot.id, pb.pos_fork + 1, -1);
+                }
+                const float score = (float) (total_lp / (double) n_toks_scored);
+                if (score > best_score) {
+                    best_score = score;
+                    best_w     = w;
+                }
+            }
+
+            if (best_w != 0) {
+                slot.n_mtp_beam_overrides++;
+            }
+            const llama_token win_id = pb.cands[best_w].id;
+            common_sampler_accept(slot.smpl.get(), win_id, true);
+            pb.accepted.push_back(win_id);
+
+            if (trace > 0) {
+                SLT_INF(slot, "accepted %2zu/%2zu draft tokens (mtp-beam best_w=%d)\n", pb.accepted.size() - 1, pb.n_draft, best_w);
+            }
+
+            commit_spec_tokens(slot, pb.n_draft, {}, std::move(pb.accepted));
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

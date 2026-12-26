@@ -1,10 +1,12 @@
 #include "models.h"
+#include "../llama-mmap.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 
 #include <cmath>
+#include <cstring>
 
 // hy_v4 iHC, gated MLA and sinks, plus: sparse and sliding-window layers over one MLA geometry,
 // sandwich norms, and routed experts at n_expert_latent instead of n_embd
@@ -400,6 +402,8 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::vector<ggml_tensor *> engram_ids;
+    std::vector<ggml_tensor *> engram_embs;
+    std::vector<float>         engram_emb_buf;
     std::vector<ggml_tensor *> engram_valid;
 
     const llama_model_hy_v4_flash & model;
@@ -407,31 +411,65 @@ public:
 };
 
 void llm_graph_input_hy_v4_flash::set_input(const llama_ubatch * ubatch) {
-    if (engram_ids.empty()) {
+    if (engram_embs.empty() && engram_ids.empty()) {
         return;
     }
+
+    const size_t n_eng = !engram_embs.empty() ? engram_embs.size() : engram_ids.size();
 
     // a token shared by several sequences has the same history in each, so its first one resolves it
     std::vector<llama_token> prev;
     mctx->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
 
-    // hash every module before the first gather, so a lazily read table gets one batched readahead
-    std::vector<std::vector<int32_t>> ids(engram_ids.size());
-    std::vector<std::vector<float>>   valid(engram_ids.size());
+    // hash every module before the first gather, so a lazily read table gets one batched readahead or direct-IO gather
+    std::vector<std::vector<int32_t>> ids(n_eng);
+    std::vector<std::vector<float>>   valid(n_eng);
     std::vector<int32_t> all;
-    for (size_t e = 0; e < engram_ids.size(); ++e) {
+    for (size_t e = 0; e < n_eng; ++e) {
         model.engram_hash((int) e, *ubatch, prev, ids[e], valid[e]);
         all.insert(all.end(), ids[e].begin(), ids[e].end());
     }
-    if (model.can_prefetch.count(model.per_layer_tok_embd)) {
-        llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
-    }
-    for (size_t e = 0; e < engram_ids.size(); ++e) {
-        if (engram_ids[e]->buffer) {
-            ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
+    if (!engram_embs.empty()) {
+        ggml_tensor * ple = model.per_layer_tok_embd;
+        const int64_t head_dim = ple->ne[0];
+        engram_emb_buf.resize(all.size() * (size_t) head_dim);
+        bool ok = model.ple_row_reader &&
+            model.ple_row_reader->gather_f32(all.data(), all.size(), ple->type, head_dim, engram_emb_buf.data());
+        if (!ok) {
+            const auto * base = (const uint8_t *) ple->data;
+            ggml_to_float_t to_float = ggml_get_type_traits(ple->type)->to_float;
+            for (size_t i = 0; i < all.size(); ++i) {
+                const uint8_t * raw = base + (size_t) all[i] * ple->nb[1];
+                float * dst = engram_emb_buf.data() + i * (size_t) head_dim;
+                if (ple->type == GGML_TYPE_F32) {
+                    std::memcpy(dst, raw, (size_t) head_dim * sizeof(float));
+                } else {
+                    to_float(raw, dst, head_dim);
+                }
+            }
         }
-        if (engram_valid[e]->buffer) {
-            ggml_backend_tensor_set(engram_valid[e], valid[e].data(), 0, valid[e].size()*sizeof(float));
+        size_t off = 0;
+        for (size_t e = 0; e < n_eng; ++e) {
+            const size_t n_floats = ids[e].size() * (size_t) head_dim;
+            if (engram_embs[e]->buffer) {
+                ggml_backend_tensor_set(engram_embs[e], engram_emb_buf.data() + off, 0, n_floats * sizeof(float));
+            }
+            if (engram_valid[e]->buffer) {
+                ggml_backend_tensor_set(engram_valid[e], valid[e].data(), 0, valid[e].size()*sizeof(float));
+            }
+            off += n_floats;
+        }
+    } else {
+        if (model.can_prefetch.count(model.per_layer_tok_embd)) {
+            llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
+        }
+        for (size_t e = 0; e < n_eng; ++e) {
+            if (engram_ids[e]->buffer) {
+                ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
+            }
+            if (engram_valid[e]->buffer) {
+                ggml_backend_tensor_set(engram_valid[e], valid[e].data(), 0, valid[e].size()*sizeof(float));
+            }
         }
     }
 }
@@ -443,6 +481,9 @@ bool llm_graph_input_hy_v4_flash::can_reuse(const llm_graph_params & params) {
     bool res = true;
     for (auto * t : engram_ids) {
         res &= t->ne[0] == (int64_t) (model.hparams.ple_n_heads*params.ubatch.n_tokens);
+    }
+    for (auto * t : engram_embs) {
+        res &= t->ne[1] == (int64_t) (model.hparams.ple_n_heads*params.ubatch.n_tokens);
     }
     return res;
 }
@@ -1030,16 +1071,12 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
             static_cast<const llama_model_hy_v4_flash &>(model), inp_attn->get_dsa()->mctx->get_mla());
     std::vector<ggml_tensor *> engram_rows;
     std::vector<ggml_tensor *> engram_valid;
+    const bool use_ple_reader = model.ple_row_reader && model.ple_row_reader->ok();
     for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
         if (!hparams.is_ple(il)) {
             continue;
         }
         const int64_t n_cols = hparams.ple_n_heads;
-
-        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_cols*n_tokens);
-        ggml_set_input(ids);
-        ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
-        inp_eng->engram_ids.push_back(ids);
 
         ggml_tensor * valid = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_cols*n_tokens);
         ggml_set_input(valid);
@@ -1047,7 +1084,20 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
         inp_eng->engram_valid.push_back(valid);
         engram_valid.push_back(valid);
 
-        ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+        ggml_tensor * rows = nullptr;
+        if (use_ple_reader) {
+            ggml_tensor * emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_cols*n_tokens);
+            ggml_set_input(emb);
+            ggml_set_name(emb, ("engram_emb-" + std::to_string(il)).c_str());
+            inp_eng->engram_embs.push_back(emb);
+            rows = emb;
+        } else {
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_cols*n_tokens);
+            ggml_set_input(ids);
+            ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
+            inp_eng->engram_ids.push_back(ids);
+            rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+        }
         rows = ggml_reshape_3d(ctx0, rows, hparams.ple_head_dim, n_cols, n_tokens);
         cb(rows, "engram_rows", il);
         ggml_build_forward_expand(gf, rows);

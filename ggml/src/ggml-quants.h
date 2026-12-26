@@ -116,6 +116,12 @@ GGML_API void iq2xs_free_impl(enum ggml_type type);
 GGML_API void iq3xs_init_impl(int grid_size);
 GGML_API void iq3xs_free_impl(int grid_size);
 
+// runtime-built IQ lookup tables, so a backend can mirror them onto its device
+GGML_API const void * ggml_iq2_tables(enum ggml_type type, int * grid_size, int * map_size, int * nneighbours,
+                                      const int ** map, const uint16_t ** neighbours);
+GGML_API const void * ggml_iq3_tables(int grid_size_in, int * grid_size, int * map_size, int * nneighbours,
+                                      const int ** map, const uint16_t ** neighbours);
+
 #ifdef __cplusplus
 }
 #endif

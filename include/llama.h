@@ -213,6 +213,7 @@ extern "C" {
         LLAMA_LOAD_MODE_MLOCK      =  2, // force system to keep model in RAM rather than swapping or compressing
         LLAMA_LOAD_MODE_MMAP_MLOCK =  3, // mmap + force system to keep model in RAM rather than swapping or compressing
         LLAMA_LOAD_MODE_DIRECT_IO  =  4, // use direct I/O if available
+        LLAMA_LOAD_MODE_DIRECT_IO_MAP = 5, // direct I/O for tensors on device buffers, mmap for those on host buffers
     };
 
     LLAMA_API const char * llama_load_mode_name(enum llama_load_mode load_mode);
@@ -525,6 +526,7 @@ extern "C" {
         const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
         uint32_t tensor_alignment;                                  // tensor alignment in bytes (0 = default/inherit, else power of 2 >= 32)
         bool no_tensor_first_split;                                 // store metadata only in the first split file and tensors in following splits
+        bool target_tie_experts;                                    // routed experts per layer: gate = up, down one bit-class higher
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

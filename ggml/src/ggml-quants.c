@@ -2936,13 +2936,14 @@ typedef struct {
     uint64_t * grid;
     int      * map;
     uint16_t * neighbours;
+    int        nneighbours;
 } iq2_entry_t;
 
 static iq2_entry_t iq2_data[4] = {
-    {NULL, NULL, NULL},
-    {NULL, NULL, NULL},
-    {NULL, NULL, NULL},
-    {NULL, NULL, NULL},
+    {NULL, NULL, NULL, 0},
+    {NULL, NULL, NULL, 0},
+    {NULL, NULL, NULL, 0},
+    {NULL, NULL, NULL, 0},
 };
 
 static inline int iq2_data_index(enum ggml_type type) {
@@ -3312,6 +3313,7 @@ void iq2xs_init_impl(enum ggml_type type) {
     //printf("%s: %d neighbours in total\n", __func__, num_neighbors);
     kneighbors_q2xs = (uint16_t *)malloc((num_neighbors + num_not_in_map)*sizeof(uint16_t));
     iq2_data[gindex].neighbours = kneighbors_q2xs;
+    iq2_data[gindex].nneighbours = num_neighbors + num_not_in_map;
 
     int * offsets = (int *)malloc(kmap_size*sizeof(int));
     GGML_ASSERT(offsets);
@@ -3893,11 +3895,12 @@ typedef struct {
     uint32_t * grid;
     int      * map;
     uint16_t * neighbours;
+    int        nneighbours;
 } iq3_entry_t;
 
 static iq3_entry_t iq3_data[2] = {
-    {NULL, NULL, NULL},
-    {NULL, NULL, NULL},
+    {NULL, NULL, NULL, 0},
+    {NULL, NULL, NULL, 0},
 };
 
 static inline int iq3_data_index(int grid_size) {
@@ -4053,6 +4056,7 @@ void iq3xs_init_impl(int grid_size) {
     //printf("%s: %d neighbours in total\n", __func__, num_neighbors);
     kneighbors_q3xs = (uint16_t *)malloc((num_neighbors + num_not_in_map)*sizeof(uint16_t));
     iq3_data[gindex].neighbours = kneighbors_q3xs;
+    iq3_data[gindex].nneighbours = num_neighbors + num_not_in_map;
 
     int * offsets = (int *)malloc(kmap_size*sizeof(int));
     GGML_ASSERT(offsets);
@@ -4121,6 +4125,31 @@ void iq3xs_free_impl(int grid_size) {
         free(iq3_data[gindex].map);        iq3_data[gindex].map  = NULL;
         free(iq3_data[gindex].neighbours); iq3_data[gindex].neighbours = NULL;
     }
+}
+
+// The IQ grids/maps/neighbour lists are built at runtime by iq2xs_init_impl /
+// iq3xs_init_impl. Expose them so a backend can mirror them onto its own device
+// instead of rebuilding them. Call ggml_quantize_init(type) first.
+const void * ggml_iq2_tables(enum ggml_type type, int * grid_size, int * map_size, int * nneighbours,
+                             const int ** map, const uint16_t ** neighbours) {
+    const int gindex = iq2_data_index(type);
+    if (grid_size)   { *grid_size   = iq2_grid_size(type); }
+    if (map_size)    { *map_size    = 43692; }
+    if (nneighbours) { *nneighbours = iq2_data[gindex].nneighbours; }
+    if (map)         { *map         = iq2_data[gindex].map; }
+    if (neighbours)  { *neighbours  = iq2_data[gindex].neighbours; }
+    return iq2_data[gindex].grid;
+}
+
+const void * ggml_iq3_tables(int grid_size_in, int * grid_size, int * map_size, int * nneighbours,
+                             const int ** map, const uint16_t ** neighbours) {
+    const int gindex = iq3_data_index(grid_size_in);
+    if (grid_size)   { *grid_size   = grid_size_in; }
+    if (map_size)    { *map_size    = 4096; }
+    if (nneighbours) { *nneighbours = iq3_data[gindex].nneighbours; }
+    if (map)         { *map         = iq3_data[gindex].map; }
+    if (neighbours)  { *neighbours  = iq3_data[gindex].neighbours; }
+    return iq3_data[gindex].grid;
 }
 
 static int iq3_find_best_neighbour(const uint16_t * GGML_RESTRICT neighbours, const uint32_t * GGML_RESTRICT grid,

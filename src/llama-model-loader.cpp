@@ -568,7 +568,12 @@ llama_model_loader::llama_model_loader(
     tensor_buft_overrides = param_tensor_buft_overrides_p;
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
-    this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+    this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO || load_mode == LLAMA_LOAD_MODE_DIRECT_IO_MAP;
+
+    // direct I/O for the device-resident tensors, mmap for the host-resident ones. this is
+    // what lets a model larger than VRAM + RAM load: the overflow stays file-backed instead
+    // of being read into anonymous memory that does not exist.
+    this->map_host_tensors = load_mode == LLAMA_LOAD_MODE_DIRECT_IO_MAP;
 
     if (!fname.empty()) {
         // Load the main GGUF
@@ -1200,6 +1205,11 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    return add_forced(name, t, w);
+}
+
+bool llama_model_loader::lazy_read::add_forced(const std::string & name, const ggml_tensor * t,
+        const llama_tensor_weight * w, bool verbose) {
     if (!llama_mmap::SUPPORTED) {
         LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
                 __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
@@ -1210,8 +1220,13 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
         tensors.insert(name);
 
-        LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
-                __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+        if (verbose) {
+            LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+        } else {
+            LLAMA_LOG_DEBUG("%s: tensor %s (size = %zu MiB) served from the file mapping\n",
+                    __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+        }
     }
 
     return true;
@@ -1404,7 +1419,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
-                                LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
+                                LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode dio+map for better performance\n");
                             });
                         }
                     } else {
@@ -1427,9 +1442,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // avoid using a host buffer when using mmap, or when host-resident tensors are
+        // going to be served from the mapping (a pinned buffer cannot be mapped)
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if ((use_mmap || map_host_tensors) && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -1530,6 +1546,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    // LLAMA_LOAD_MODE_DIRECT_IO_MAP: a tensor that ended up on a host buffer is served from
+    // the file mapping rather than read into anonymous memory, so a model larger than
+    // VRAM + RAM still loads. This has to happen here and not in lazy.add(), because it
+    // depends on the buffer type buft_for_tensor() just resolved.
+    if (map_host_tensors && !is_lazy && !files.empty() && ggml_backend_buft_is_host(buft)) {
+        is_lazy = lazy.add_forced(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()),
+                                  /*verbose =*/ false);
+        if (is_lazy) {
+            buft = lazy_read::buft();
+        }
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -1616,8 +1644,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
+            // host-resident tensors under dio+map are read whole, in long contiguous runs,
+            // so they want readahead; genuinely lazy (row-streamed) tensors do not
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+                    lazy.for_file(idx), /*lazy_random =*/ !map_host_tensors);
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());

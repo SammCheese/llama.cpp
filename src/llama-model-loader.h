@@ -84,7 +84,11 @@ struct llama_model_loader {
     bool load_mtp;
 
     // handle TENSOR_READ_LAZY
-    // use case: keep PLE / engrams embd tensors on disk, read them on demand
+    // use cases:
+    //   - keep PLE / engrams embd tensors on disk, read them on demand
+    //   - LLAMA_LOAD_MODE_DIRECT_IO_MAP: keep host-resident tensors on disk so that a
+    //     model larger than VRAM + RAM still loads, while the device-resident part is
+    //     read with direct I/O instead of through the (much slower) page-fault path
     struct lazy_read {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
@@ -92,6 +96,13 @@ struct llama_model_loader {
         // decide whether this tensor is read lazily
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
+
+        // record a tensor unconditionally, bypassing `mode` and the size threshold:
+        // the placement decision has already been made by the caller
+        bool add_forced(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w,
+                        bool verbose = true);
+
+        size_t count() const { return tensors.size(); }
 
         bool any() const {
             return !ranges.empty();
@@ -125,6 +136,10 @@ struct llama_model_loader {
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
     } lazy;
+
+    // LLAMA_LOAD_MODE_DIRECT_IO_MAP: tensors that land on a host buffer are mapped
+    // rather than read into anonymous memory
+    bool map_host_tensors = false;
 
     llama_files files;
     llama_ftype ftype;

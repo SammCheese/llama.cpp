@@ -2663,6 +2663,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
+        {"--tokens-file"}, "FNAME",
+        "evaluate these token ids (raw little-endian int32, as numpy's tofile writes them) instead of tokenizing -f; "
+        "chunks are consecutive n_ctx-token slices, the first token of each replaced by BOS when the vocab adds one",
+        [](common_params & params, const std::string & value) {
+            params.tokens_file = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--ppl-stride"}, "N",
         string_format("stride for perplexity calculation (default: %d)", params.ppl_stride),
         [](common_params & params, int value) {
@@ -2855,7 +2863,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)\n"
         "- mlock: force system to keep model in RAM rather than swapping or compressing\n"
         "- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing\n"
-        "- dio: use DirectIO if available\n",
+        "- dio: use DirectIO if available\n"
+        "- dio+map: DirectIO for tensors on device buffers, mmap for those on host buffers;\n"
+        "           lets a model larger than VRAM + RAM load, with the overflow left on disk\n",
         [](common_params & params, const std::string & value) {
             /**/ if (value == "auto")       { params.load_mode = LLAMA_LOAD_MODE_AUTO;       }
             else if (value == "none")       { params.load_mode = LLAMA_LOAD_MODE_NONE;       }
@@ -2863,6 +2873,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else if (value == "mlock")      { params.load_mode = LLAMA_LOAD_MODE_MLOCK;      }
             else if (value == "mmap+mlock") { params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; }
             else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }
+            else if (value == "dio+map")    { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO_MAP; }
             else { throw std::invalid_argument("invalid value"); }
             params.moe_cache_fit_keep.load_mode = true;
         }

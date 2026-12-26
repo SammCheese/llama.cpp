@@ -43,6 +43,7 @@
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
+#include "ggml-cuda/quantize-weights.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
@@ -1973,8 +1974,24 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
 
 static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
-    // very large pinned allocations can fail (e.g. on Windows) and fall back to pageable memory, smaller ones succeed
-    return 4ull*1024*1024*1024;
+
+    static size_t max_size = []() -> size_t {
+        const char * val = getenv("GGML_CUDA_HOST_MAX_BUFFER_SIZE_MB");
+        if (val != nullptr) {
+            const size_t mb = (size_t) strtoull(val, nullptr, 10);
+            if (mb > 0) {
+                return mb * 1024 * 1024;
+            }
+        }
+#ifdef _WIN32
+        // very large pinned allocations can fail on Windows and fall back to pageable memory
+        return 4ull * 1024 * 1024 * 1024;
+#else
+        return 8ull * 1024 * 1024 * 1024;
+#endif
+    }();
+
+    return max_size;
 }
 
 ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
@@ -4834,6 +4851,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_cuda_quantize_weights") == 0) {
+        return (void *)ggml_cuda_quantize_weights;
+    }
+    if (strcmp(name, "ggml_backend_cuda_quantize_weights_supports") == 0) {
+        return (void *)ggml_cuda_quantize_weights_supports;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;

@@ -116,6 +116,12 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+
+    # The weight quantizers must track ggml-quants.c decision for decision. nvcc
+    # contracts a*b+c into an FMA where gcc does not, which shifts an error sum
+    # enough to pick a different scale in make_qkx2_quants' search. -use_fast_math
+    # also makes / and sqrtf approximate and flushes denormals; undo that here too.
+    set_source_files_properties("quantize-weights.cu" PROPERTIES COMPILE_OPTIONS "-fmad=false;-prec-div=true;-prec-sqrt=true;-ftz=false")
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")

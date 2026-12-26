@@ -13,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -22,6 +23,44 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+
+// GPU weight quantization resolved through the backend registry so this still links without CUDA.
+// Set LLAMA_QUANT_NO_GPU=1 to force the CPU path.
+typedef bool (*llama_quant_gpu_fn)(enum ggml_type, const float *, void *, int64_t, int64_t, const float *);
+typedef bool (*llama_quant_gpu_supports_fn)(enum ggml_type);
+
+static llama_quant_gpu_fn          g_quant_gpu          = nullptr;
+static llama_quant_gpu_supports_fn g_quant_gpu_supports = nullptr;
+
+static void llama_quant_gpu_init() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (getenv("LLAMA_QUANT_NO_GPU")) {
+            LLAMA_LOG_INFO("%s: LLAMA_QUANT_NO_GPU set, quantizing on the CPU\n", __func__);
+            return;
+        }
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        if (!reg) { return; }
+        g_quant_gpu          = (llama_quant_gpu_fn)          ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_quantize_weights");
+        g_quant_gpu_supports = (llama_quant_gpu_supports_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_quantize_weights_supports");
+        if (!g_quant_gpu || !g_quant_gpu_supports) {
+            g_quant_gpu          = nullptr;
+            g_quant_gpu_supports = nullptr;
+            return;
+        }
+        LLAMA_LOG_INFO("%s: using CUDA for weight quantization\n", __func__);
+    });
+}
+
+static bool llama_quant_gpu_supports(enum ggml_type type) {
+    llama_quant_gpu_init();
+    return g_quant_gpu_supports && g_quant_gpu_supports(type);
+}
+
+static bool llama_quant_gpu_rows(enum ggml_type type, const float * src, void * dst,
+                                 int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    return g_quant_gpu && g_quant_gpu(type, src, dst, nrows, n_per_row, imatrix);
+}
 
 // result of parsing --tensor-type option
 // (changes to this struct must be reflected in tools/quantize/quantize.cpp)
@@ -877,7 +916,12 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
             const int64_t row_global = first_row + row;
             const int64_t this_nrow  = std::min(nrows - row, nrows_per_expert - row_global % nrows_per_expert);
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
+            size_t this_size;
+            if (llama_quant_gpu_supports(new_type) && llama_quant_gpu_rows(new_type, f32_data + row * n_per_row, this_data, this_nrow, n_per_row, imatrix_for_row(row_global))) {
+                this_size = this_nrow * row_size;
+            } else {
+                this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
+            }
             if (!ggml_validate_row_data(new_type, this_data, this_size)) { throw std::runtime_error("quantized data validation failed"); }
 
             new_size += this_size;
@@ -885,6 +929,27 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
         }
 
         return new_size;
+    }
+
+    // the GPU is the parallelism; splitting this over CPU threads only adds concurrent launches on the same device
+    if (llama_quant_gpu_supports(new_type)) {
+        size_t new_size = 0;
+        for (int64_t row = 0; row < nrows;) {
+            const int64_t row_global = first_row + row;
+            const int64_t this_nrow  = std::min(nrows - row, nrows_per_expert - row_global % nrows_per_expert);
+            void * this_data = (char *) new_data + row * row_size;
+            if (!llama_quant_gpu_rows(new_type, f32_data + row * n_per_row, this_data, this_nrow, n_per_row, imatrix_for_row(row_global))) {
+                new_size = 0;
+                break; // fall through to the CPU path below
+            }
+            const size_t this_size = this_nrow * row_size;
+            if (!ggml_validate_row_data(new_type, this_data, this_size)) {
+                throw std::runtime_error("quantized data validation failed");
+            }
+            new_size += this_size;
+            row += this_nrow;
+        }
+        if (new_size > 0) { return new_size; }
     }
 
     std::mutex mutex;
@@ -938,6 +1003,7 @@ struct type_scores {
     double error = 0.0;
     double mse = 0.0;
     double wce = 0.0;
+    ggml_type tied_type = GGML_TYPE_COUNT; // tied expert unit: gate/up type while type is down
 };
 
 // Tensor quantization type choice
@@ -950,6 +1016,7 @@ struct type_choice {
     float max_bpw = 0.0;
     size_t n_elements = 0;
     float boost = 1.0f;
+    int tie_group = -1; // index into tied_members when this entry is a tied expert unit
 };
 
 // Returns tensor type overrides that meet a global file size or bpw target.
@@ -997,13 +1064,14 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         GGML_TYPE_Q5_K,
         GGML_TYPE_Q6_K,
         GGML_TYPE_Q8_0,
+        GGML_TYPE_MXFP4,
         GGML_TYPE_F16,
         GGML_TYPE_BF16,
     };
 
     static constexpr double TBT_EPSILON = 1e-12;
     static constexpr double TBT_INFINITY = std::numeric_limits<double>::infinity();
-    static constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5632;    // "BPW-V2"
+    static constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5633;    // "BPW-V3": candidates stored before hull pruning
     static constexpr uint64_t PROBE_STATE_MAGIC = 0x444B4C2D5631;  // "DKL-V1"
     static constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
     static constexpr float ffn_down_boost = 6.0f;
@@ -1200,7 +1268,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             ofs.write((const char *)& len, sizeof(len));
             ofs.write(name.data(), len);
 
-            const auto & saved = probed ? tn.evaluations : tn.candidates;
+            const auto & saved = tn.evaluations;
             const uint64_t sz = saved.size();
             ofs.write((const char *)& sz, sizeof(sz));
             ofs.write((const char *)& tn.choice, sizeof(tn.choice));
@@ -1290,8 +1358,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             ifs.read((char *)& ne, sizeof(ne));
             si.n_elements = (size_t)ne;
 
-            si.candidates.resize(sz);
-            for (auto & cd : si.candidates) {
+            si.evaluations.resize(sz);
+            for (auto & cd : si.evaluations) {
                 if (!ifs.good()) { break; }
                 int32_t t = 0;
                 uint64_t b = 0;
@@ -1308,7 +1376,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 ifs.read((char *)& cd.error, sizeof(cd.error));
             }
 
-            if (probed) { si.evaluations = si.candidates; }
+            si.candidates = si.evaluations;
             out.emplace(std::move(name), std::move(si));
         }
 
@@ -1420,6 +1488,41 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         const bool has_vals = values_sample != nullptr;
         const bool has_acts = activations_sample != nullptr;
+
+        // quantize every sampled row in one launch per slice
+        std::vector<float> dq_all;
+        bool gpu_batched = false;
+        if (llama_quant_gpu_supports(quant_type)) {
+            std::vector<uint8_t> q_all;
+            try {
+                q_all.resize(sample_rows * row_sz);
+                dq_all.resize(sample_elems);
+            } catch (const std::bad_alloc &) {
+                dq_all.clear();
+            }
+            if (!dq_all.empty()) {
+                bool ok = true;
+                size_t off = 0;
+                size_t ridx = 0;
+                for (int64_t s2 = 0; ok && s2 < ne2; ++s2) {
+                    const int64_t rs = rows_sample[s2];
+                    if (rs == 0) { continue; }
+                    const float * v = has_vals ? values_sample + s2 * n_per_row : nullptr;
+                    ok = llama_quant_gpu_rows(quant_type, f32_sample.data() + off,
+                                              q_all.data() + ridx * row_sz, rs, n_per_row, v);
+                    off  += (size_t) rs * n_per_row;
+                    ridx += (size_t) rs;
+                }
+                if (ok) {
+                    for (size_t r = 0; r < sample_rows; ++r) {
+                        traits->to_float(q_all.data() + r * row_sz, dq_all.data() + r * n_per_row, (int) n_per_row);
+                    }
+                    gpu_batched = true;
+                } else {
+                    dq_all.clear();
+                }
+            }
+        }
         const bool use_wce = has_acts && has_vals && is_angle_sensitive(t->name);
         const float * valw = values_winsorized ? values_winsorized : values_sample;
 
@@ -1494,8 +1597,13 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
                 for (int64_t r = 0; r < rs; ++r, ++sample_idx) {
                     const float * wx = f32_sample.data() + off;
-                    float * wy = dequantized_buffer.data();
-                    quant_dequant_row(wx, wy, v);
+                    const float * wy;
+                    if (gpu_batched) {
+                        wy = dq_all.data() + (size_t) sample_idx * n_per_row;
+                    } else {
+                        quant_dequant_row(wx, dequantized_buffer.data(), v);
+                        wy = dequantized_buffer.data();
+                    }
 
                     double dot = 0.0;
                     double ny = 0.0;
@@ -1564,8 +1672,13 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
             for (int64_t r = 0; r < rs; ++r, ++row_idx) {
                 const float * x = f32_sample.data() + off;
-                float * y = dequantized_buffer.data();
-                quant_dequant_row(x, y, val);
+                const float * y;
+                if (gpu_batched) {
+                    y = dq_all.data() + (size_t) row_idx * n_per_row;
+                } else {
+                    quant_dequant_row(x, dequantized_buffer.data(), val);
+                    y = dequantized_buffer.data();
+                }
 
                 double w_err = 0.0;
                 double bias_num = 0.0;
@@ -2180,10 +2293,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         if (auto tn = bpw_data.find(name); tn != bpw_data.end()) {
             type_choice tc;
             tc.w = tw;
-            tc.candidates = tn->second.candidates;
-            tc.choice = tn->second.choice;
-            tc.min_bpw = tn->second.min_bpw;
-            tc.max_bpw = tn->second.max_bpw;
+            tc.evaluations = tn->second.evaluations;
+            tc.candidates = tc.evaluations;
             tc.n_elements = tn->second.n_elements ? tn->second.n_elements : (size_t)ggml_nelements(tensor);
             // remove ignored types
             if (qs.has_ignored_types) {
@@ -2204,18 +2315,13 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                     fb.bpw = fb.bytes * 8.0f / tc.n_elements;
                     tc.candidates.push_back(fb);
                 }
-
-                tc.choice = 0;
             }
 
-            // probed checkpoints hold candidates before pruning
-            if (probed) {
-                tc.evaluations = tc.candidates;
-                simplify_pareto(tc.candidates);
-                tc.choice = 0;
-                tc.min_bpw = tc.candidates.front().bpw;
-                tc.max_bpw = tc.candidates.back().bpw;
-            }
+            // the hull depends on which types are allowed, so rebuild it on every run
+            simplify_pareto(tc.candidates);
+            tc.choice = 0;
+            tc.min_bpw = tc.candidates.front().bpw;
+            tc.max_bpw = tc.candidates.back().bpw;
 
             return tc;
         }
@@ -2716,8 +2822,8 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             for (auto & tn : all_tensors) {
                 const auto it = probe_scale.find(ggml_get_name(tn.w->tensor));
                 if (it == probe_scale.end()) { continue; }
+                for (auto & c : tn.evaluations) { c.error *= it->second; }
                 tn.candidates = tn.evaluations;
-                for (auto & c : tn.candidates) { c.error *= it->second; }
                 simplify_pareto(tn.candidates);
                 tn.choice = 0;
             }
@@ -2760,7 +2866,16 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
                 }
 
                 if (idx == -1) {
-                    // Pinned type was pareto-pruned or not evaluated; add with unknown error
+                    // pruned from the hull but evaluated: keep its measured error
+                    const auto rc = std::find_if(tn.evaluations.begin(), tn.evaluations.end(), [&](const type_scores & c) { return c.type == mc; });
+                    if (rc != tn.evaluations.end()) {
+                        tn.candidates.push_back(*rc);
+                        idx = (int)tn.candidates.size() - 1;
+                    }
+                }
+
+                if (idx == -1) {
+                    // Pinned type was not evaluated; add with unknown error
                     type_scores ts;
                     ts.type = mc;
                     ts.bpw = (float)tensor_bpw(tn.w->tensor, mc);
@@ -2779,6 +2894,155 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         all_tensors = std::move(variable_tensors);
     }
+
+    // Tie each layer's routed experts: gate and up share one type and down sits one bit-class above it.
+    std::vector<std::array<type_choice, 3>> tied_members; // gate, up, down of each unit
+    if (qs.params->target_tie_experts) {
+        auto bit_class = [](const ggml_type t) -> int {
+            switch (t) {
+                case GGML_TYPE_IQ1_S:
+                case GGML_TYPE_IQ1_M:
+                    return 1;
+                case GGML_TYPE_IQ2_XXS:
+                case GGML_TYPE_IQ2_XS:
+                case GGML_TYPE_IQ2_S:
+                case GGML_TYPE_Q2_K:
+                    return 2;
+                case GGML_TYPE_IQ3_XXS:
+                case GGML_TYPE_IQ3_S:
+                case GGML_TYPE_Q3_K:
+                    return 3;
+                case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_MXFP4:
+                    return 4;
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_Q5_K:
+                    return 5;
+                case GGML_TYPE_Q6_K:
+                    return 6;
+                case GGML_TYPE_Q8_0:
+                    return 8;
+                case GGML_TYPE_F16:
+                case GGML_TYPE_BF16:
+                    return 16;
+                default:
+                    return -1;
+            }
+        };
+        auto next_class = [](const int c) -> int {
+            constexpr int ladder[] = { 1, 2, 3, 4, 5, 6, 8, 16 };
+            for (size_t i = 0; i + 1 < std::size(ladder); ++i) {
+                if (ladder[i] == c) { return ladder[i + 1]; }
+            }
+            return -1;
+        };
+        auto allowed = [&](const type_choice & tc) {
+            std::vector<type_scores> out;
+            for (const auto & c : tc.evaluations) {
+                if (c.type >= 0 && c.type < GGML_TYPE_COUNT && qs.ignored_types[c.type]) { continue; }
+                out.push_back(c);
+            }
+            return out;
+        };
+
+        const std::regex expert_re("blk\\.([0-9]+)\\.ffn_(gate|up|down)_exps\\.weight");
+        std::map<int, std::array<int, 3>> layers;
+        for (size_t i = 0; i < all_tensors.size(); ++i) {
+            const std::string name = ggml_get_name(all_tensors[i].w->tensor);
+            std::smatch m;
+            if (!std::regex_match(name, m, expert_re)) { continue; }
+            auto & slot = layers.try_emplace(std::stoi(m[1].str()), std::array<int, 3>{ -1, -1, -1 }).first->second;
+            slot[m[2] == "gate" ? 0 : m[2] == "up" ? 1 : 2] = (int)i;
+        }
+
+        std::vector<bool> absorbed(all_tensors.size(), false);
+        std::vector<type_choice> units;
+        for (const auto & [layer, idx] : layers) {
+            if (idx[0] < 0 || idx[1] < 0 || idx[2] < 0) { continue; }
+            const auto gate = allowed(all_tensors[idx[0]]);
+            const auto up   = allowed(all_tensors[idx[1]]);
+            const auto down = allowed(all_tensors[idx[2]]);
+
+            type_choice unit;
+            unit.w = all_tensors[idx[2]].w;
+            unit.n_elements = all_tensors[idx[0]].n_elements + all_tensors[idx[1]].n_elements + all_tensors[idx[2]].n_elements;
+            for (const auto & g : gate) {
+                const auto u = std::find_if(up.begin(), up.end(), [&](const type_scores & c) { return c.type == g.type; });
+                if (u == up.end()) { continue; }
+                const int dc = next_class(bit_class(g.type));
+                const bool g_src = g.type == all_tensors[idx[0]].w->tensor->type;
+                const ggml_type d_src = all_tensors[idx[2]].w->tensor->type;
+                for (const auto & d : down) {
+                    const bool keep_src = g_src && d.type == d_src;
+                    if ((dc < 0 || bit_class(d.type) != dc) && !keep_src) { continue; }
+                    type_scores pair;
+                    pair.type = d.type;
+                    pair.tied_type = g.type;
+                    pair.bytes = g.bytes + u->bytes + d.bytes;
+                    pair.error = g.error + u->error + d.error;
+                    pair.bpw = (float)((double)pair.bytes * 8.0 / (double)unit.n_elements);
+                    unit.candidates.push_back(pair);
+                }
+            }
+
+            if (unit.candidates.empty()) {
+                LLAMA_LOG_WARN("\t%s: layer %d has no gate/up/down type pair one bit-class apart; its experts stay independent\n", func, layer);
+                continue;
+            }
+
+            simplify_pareto(unit.candidates);
+            unit.choice = 0;
+            unit.min_bpw = unit.candidates.front().bpw;
+            unit.max_bpw = unit.candidates.back().bpw;
+            unit.tie_group = (int)tied_members.size();
+            tied_members.push_back({ std::move(all_tensors[idx[0]]), std::move(all_tensors[idx[1]]), std::move(all_tensors[idx[2]]) });
+            for (const int i : idx) { absorbed[i] = true; }
+            units.push_back(std::move(unit));
+        }
+
+        if (!units.empty()) {
+            std::vector<type_choice> rest;
+            rest.reserve(all_tensors.size() - 2 * units.size());
+            for (size_t i = 0; i < all_tensors.size(); ++i) {
+                if (!absorbed[i]) { rest.push_back(std::move(all_tensors[i])); }
+            }
+            for (auto & u : units) { rest.push_back(std::move(u)); }
+            all_tensors = std::move(rest);
+            LLAMA_LOG_INFO("%s: tying routed experts in %zu layers (gate = up, down one bit-class higher)\n", func, tied_members.size());
+        }
+    }
+
+    auto expand_tied = [&]() {
+        if (tied_members.empty()) { return; }
+        std::vector<type_choice> out;
+        out.reserve(all_tensors.size() + 2 * tied_members.size());
+        for (auto & tn : all_tensors) {
+            if (tn.tie_group < 0) {
+                out.push_back(std::move(tn));
+                continue;
+            }
+
+            const type_scores pick = tn.candidates[tn.choice];
+            auto & members = tied_members[tn.tie_group];
+            for (int k = 0; k < 3; ++k) {
+                type_choice m = std::move(members[k]);
+                const ggml_type want = k < 2 ? pick.tied_type : pick.type;
+                const auto c = std::find_if(m.evaluations.begin(), m.evaluations.end(), [&](const type_scores & s) { return s.type == want; });
+                GGML_ASSERT(c != m.evaluations.end());
+                m.candidates = { *c };
+                m.choice = 0;
+                out.push_back(std::move(m));
+            }
+        }
+
+        all_tensors = std::move(out);
+        tied_members.clear();
+    };
 
     size_t pinned_bytes = 0;
     for (const auto & tc : pinned_tensors) { pinned_bytes += tc.candidates[tc.choice].bytes; }
@@ -2852,6 +3116,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
     // Get the types' override
     auto build_mix = [&]() -> std::unordered_map<std::string, ggml_type> {
+        expand_tied();
         std::unordered_map<std::string, ggml_type> quant_mix;
         std::unordered_map<std::string, const type_choice *> optimized;
         std::unordered_map<std::string, const type_choice *> pinned;
@@ -3227,7 +3492,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     }
 
     // Expert down-projection cap
-    if (global_bpw < boost_taper) {
+    if (global_bpw < boost_taper && tied_members.empty()) {
         const std::regex expert_ffn_down("blk\\.[0-9]+\\.ffn_down_exps\\.weight");
         const std::regex expert_ffn_gate("blk\\.[0-9]+\\.ffn_gate_exps\\.weight");
         const std::regex expert_ffn_up  ("blk\\.[0-9]+\\.ffn_up_exps\\.weight");
@@ -4047,7 +4312,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.abort_callback_data         =*/ nullptr,
         /*.dkl_probes                  =*/ nullptr,
         /*.tensor_alignment            =*/ 0,
-        /*.no_tensor_first_split       =*/ false
+        /*.no_tensor_first_split       =*/ false,
+        /*.target_tie_experts          =*/ false
     };
 
     return result;

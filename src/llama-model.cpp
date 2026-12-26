@@ -2050,6 +2050,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (ml.map_host_tensors && ml.lazy.count() > 0) {
+        LLAMA_LOG_INFO("%s: %zu host-resident tensors will be served from the file mapping\n",
+                __func__, ml.lazy.count());
+    }
+
     load_prec_policy(ml);
 
     // simple heuristic to disable prefetch when it is (probably) not helpful

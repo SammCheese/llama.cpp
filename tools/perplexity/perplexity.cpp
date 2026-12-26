@@ -439,6 +439,23 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
     return {tokens, std::exp(nll / count), logit_history, prob_history};
 }
 
+// --tokens-file: raw int32 token ids
+static std::vector<llama_token> read_tokens_file(const std::string & path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        throw std::runtime_error("cannot open --tokens-file " + path);
+    }
+    const std::streamsize n = f.tellg();
+    if (n % (std::streamsize) sizeof(llama_token) != 0) {
+        throw std::runtime_error("--tokens-file " + path + ": size is not a multiple of 4");
+    }
+    std::vector<llama_token> tokens(n / sizeof(llama_token));
+    f.seekg(0);
+    f.read(reinterpret_cast<char *>(tokens.data()), n);
+    LOG_INF("%s: %zu tokens from %s\n", __func__, tokens.size(), path.c_str());
+    return tokens;
+}
+
 static results_perplexity perplexity(llama_context * ctx, const common_params & params, const int32_t n_ctx) {
     if (params.ppl_stride > 0) {
         return perplexity_v2(ctx, params);
@@ -470,7 +487,8 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     auto tim1 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenizing the input ..\n", __func__);
 
-    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true);
+    std::vector<llama_token> tokens = params.tokens_file.empty() ? common_tokenize(ctx, params.prompt, true)
+                                                                 : read_tokens_file(params.tokens_file);
 
     auto tim2 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenization took %g ms\n",__func__,1e-3*std::chrono::duration_cast<std::chrono::microseconds>(tim2-tim1).count());

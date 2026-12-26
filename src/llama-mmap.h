@@ -51,7 +51,12 @@ struct llama_mmap {
 
     llama_mmap(const llama_mmap &) = delete;
     llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
-               const ranges & lazy_ranges = {});
+               const ranges & lazy_ranges = {},
+               // POSIX_MADV_RANDOM on the lazy ranges suits row-at-a-time streaming
+               // (PLE / engram tables). Tensors served whole from the mapping - e.g.
+               // MoE experts under LLAMA_LOAD_MODE_DIRECT_IO_MAP - are read in large
+               // contiguous runs, where disabling readahead costs one fault per page.
+               bool lazy_random = true);
     ~llama_mmap();
 
     size_t size() const;

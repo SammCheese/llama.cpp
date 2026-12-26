@@ -2238,6 +2238,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    if (per_layer_tok_embd && can_prefetch.count(per_layer_tok_embd)) {
+        const auto & w = ml.require_weight(per_layer_tok_embd->name);
+        auto reader = std::make_unique<llama_lazy_row_reader>(
+            ml.files.at(w.idx)->path(),
+            w.offs,
+            ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]),
+            per_layer_tok_embd->nb[1],
+            per_layer_tok_embd->ne[1]);
+        if (reader->ok()) {
+            LLAMA_LOG_INFO("%s: enabling async direct-IO row reader for '%s'\n", __func__, per_layer_tok_embd->name);
+            ple_row_reader = std::move(reader);
+        }
+    }
+
     load_tensors_hadamard();
 
     // inspect attn_k_norm for scalar constants and verify proportional-RoPE K=V compaction

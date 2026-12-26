@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-mmap.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -1629,10 +1630,12 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        const int64_t expected = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return emb ? (emb->ne[1] == expected) : (rows->ne[0] == expected);
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim, ple_n_heads * n_tokens] when async direct-IO is used
 
     const llama_model & model;
 
@@ -1642,6 +1645,7 @@ public:
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
     std::vector<int32_t>     idx;
+    std::vector<float>       emb_buf;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1717,9 +1721,30 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
+    ggml_tensor * ple = model.per_layer_tok_embd;
+    if (emb != nullptr) {
+        const int64_t head_dim = ple->ne[0];
+        emb_buf.resize(idx.size() * (size_t) head_dim);
+        bool ok = model.ple_row_reader &&
+            model.ple_row_reader->gather_f32(idx.data(), idx.size(), ple->type, head_dim, emb_buf.data());
+        if (!ok) {
+            const auto * base = (const uint8_t *) ple->data;
+            ggml_to_float_t to_float = ggml_get_type_traits(ple->type)->to_float;
+            for (size_t i = 0; i < idx.size(); ++i) {
+                const uint8_t * raw = base + (size_t) idx[i] * ple->nb[1];
+                float * dst = emb_buf.data() + i * (size_t) head_dim;
+                if (ple->type == GGML_TYPE_F32) {
+                    std::memcpy(dst, raw, (size_t) head_dim * sizeof(float));
+                } else {
+                    to_float(raw, dst, head_dim);
+                }
+            }
+        }
+        ggml_backend_tensor_set(emb, emb_buf.data(), 0, emb_buf.size() * sizeof(float));
+        return;
+    }
 
+    {
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
@@ -1777,13 +1802,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
-    res->add_input(std::move(ple_inp));
+    ggml_tensor * emb = nullptr;
+    if (model.ple_row_reader && model.ple_row_reader->ok()) {
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->emb);
+        emb = ple_inp->emb;
+        res->add_input(std::move(ple_inp));
+    } else {
+        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->rows);
+        ggml_tensor * rows = ple_inp->rows;
+        res->add_input(std::move(ple_inp));
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+        // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    }
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }

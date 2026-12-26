@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
@@ -1122,7 +1123,11 @@ void llama_prefetch(llama_memory_ranges mr) {
     }
     mr.resize(n_ranges);
 #if defined(_WIN32)
-    // prefetch the merged ranges in one call, so the reads can be issued concurrently
+    // PrefetchVirtualMemory on Windows serializes large scattered range lists and triggers
+    // cluster read-ahead amplification, slowing random PLE gathers by ~3x. Limit to small lists.
+    if (mr.size() > 64) {
+        return;
+    }
     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
     entries.reserve(mr.size());
     for (const auto & range : mr) {
@@ -1144,4 +1149,351 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     GGML_UNUSED(mr);
 #endif
+}
+
+// llama_lazy_row_reader
+
+struct llama_lazy_row_reader::impl {
+#if defined(_WIN32)
+    HANDLE    h_file         = INVALID_HANDLE_VALUE;
+    HANDLE    h_iocp         = nullptr;
+    uint8_t * slab           = nullptr;
+    uint64_t  data_offs      = 0;
+    uint64_t  file_size      = 0;
+    size_t    row_bytes      = 0;
+    size_t    row_stride     = 0;
+    int64_t   n_rows_total   = 0;
+    size_t    alignment      = 4096;
+    size_t    max_read_bytes = 0;
+    size_t    queue_depth    = 0;
+    bool      valid          = false;
+
+    // direct-mapped hot-row cache in RAM to absorb repeated n-grams across turns
+    size_t               cache_slots = 0;
+    size_t               cache_mask  = 0;
+    std::vector<int32_t> cache_tags;
+    std::vector<uint8_t> cache_data;
+
+    struct io_slot {
+        OVERLAPPED ov;
+        size_t     job_idx;
+        uint32_t   req_end;
+    };
+
+    struct miss_ref {
+        int32_t row_id;
+        size_t  out_pos;
+    };
+
+    struct uniq_row {
+        int32_t  row_id;
+        uint64_t file_pos;
+        size_t   ref_begin;
+        size_t   ref_end;
+    };
+
+    struct read_job {
+        uint64_t aligned_pos;
+        DWORD    read_len;
+        size_t   uniq_begin;
+        size_t   uniq_end;
+    };
+
+    std::mutex            mtx;
+    std::vector<io_slot>  slots;
+    std::vector<miss_ref> misses;
+    std::vector<uniq_row> uniqs;
+    std::vector<read_job> jobs;
+
+    static size_t align_up(size_t v, size_t a) {
+        return (v + a - 1) & ~(a - 1);
+    }
+
+    static size_t cache_slot_for(int32_t row_id, size_t mask) {
+        uint32_t h = (uint32_t) row_id * 2654435761u;
+        h ^= h >> 16;
+        return (size_t) (h & (uint32_t) mask);
+    }
+
+    impl(const char * fname, uint64_t data_offs, size_t row_bytes, size_t row_stride, int64_t n_rows_total)
+        : data_offs(data_offs), row_bytes(row_bytes), row_stride(row_stride), n_rows_total(n_rows_total) {
+        if (!fname || row_bytes == 0 || row_stride < row_bytes || n_rows_total <= 0) {
+            return;
+        }
+
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, nullptr, 0);
+        if (wlen <= 0) {
+            return;
+        }
+        std::vector<wchar_t> wpath((size_t) wlen);
+        MultiByteToWideChar(CP_UTF8, 0, fname, -1, wpath.data(), wlen);
+
+        h_file = CreateFileW(
+            wpath.data(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+            nullptr);
+        if (h_file == INVALID_HANDLE_VALUE) {
+            return;
+        }
+
+        LARGE_INTEGER fsz {};
+        if (!GetFileSizeEx(h_file, &fsz) || fsz.QuadPart <= 0) {
+            cleanup();
+            return;
+        }
+        file_size = (uint64_t) fsz.QuadPart;
+
+        const uint64_t last_end = data_offs + (uint64_t) (n_rows_total - 1) * row_stride + row_bytes;
+        if (last_end > file_size) {
+            cleanup();
+            return;
+        }
+
+        alignment = 4096;
+#if defined(NTDDI_VERSION) && defined(NTDDI_WIN8) && (NTDDI_VERSION >= NTDDI_WIN8)
+        FILE_STORAGE_INFO storage_info {};
+        if (GetFileInformationByHandleEx(h_file, FileStorageInfo, &storage_info, sizeof(storage_info))) {
+            const size_t a = std::max<size_t>({
+                4096,
+                (size_t) storage_info.LogicalBytesPerSector,
+                (size_t) storage_info.PhysicalBytesPerSectorForAtomicity,
+            });
+            if (a >= 4096 && (a & (a - 1)) == 0 && a <= 65536) {
+                alignment = a;
+            }
+        }
+#endif
+
+        max_read_bytes = align_up(alignment - 1 + row_bytes, alignment);
+        if (max_read_bytes > 4 * 1024 * 1024) {
+            cleanup();
+            return;
+        }
+
+        queue_depth = max_read_bytes <= 16384 ? 256 : std::max<size_t>(16, (4 * 1024 * 1024) / max_read_bytes);
+
+        h_iocp = CreateIoCompletionPort(h_file, nullptr, 0, 1);
+        if (!h_iocp) {
+            cleanup();
+            return;
+        }
+
+        slab = (uint8_t *) VirtualAlloc(nullptr, queue_depth * max_read_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!slab) {
+            cleanup();
+            return;
+        }
+
+        slots.resize(queue_depth);
+
+        // allocate up to 36 MiB direct-mapped raw-row cache (262144 slots for 136-byte Q8_0 rows)
+        if (row_bytes <= 65536) {
+            size_t cap = (36ull * 1024 * 1024) / row_bytes;
+            size_t p2 = 1;
+            while (p2 * 2 <= cap) {
+                p2 *= 2;
+            }
+            if (p2 >= 1024) {
+                cache_slots = p2;
+                cache_mask  = p2 - 1;
+                cache_tags.assign(cache_slots, -1);
+                cache_data.resize(cache_slots * row_bytes);
+            }
+        }
+
+        valid = true;
+    }
+
+    void cleanup() {
+        if (slab) {
+            VirtualFree(slab, 0, MEM_RELEASE);
+            slab = nullptr;
+        }
+        if (h_iocp) {
+            CloseHandle(h_iocp);
+            h_iocp = nullptr;
+        }
+        if (h_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(h_file);
+            h_file = INVALID_HANDLE_VALUE;
+        }
+        valid = false;
+    }
+
+    ~impl() {
+        cleanup();
+    }
+
+    static void decode_row(const void * raw, float * dst, ggml_type type, int64_t ne0, ggml_to_float_t to_float) {
+        if (type == GGML_TYPE_F32) {
+            std::memcpy(dst, raw, (size_t) ne0 * sizeof(float));
+        } else {
+            to_float(raw, dst, ne0);
+        }
+    }
+
+    bool gather_f32(const int32_t * rows, size_t n_rows, ggml_type type, int64_t ne0, float * dst_f32) {
+        if (!valid || !rows || !dst_f32 || n_rows == 0) {
+            return valid && n_rows == 0;
+        }
+
+        ggml_to_float_t to_float = nullptr;
+        if (type != GGML_TYPE_F32) {
+            to_float = ggml_get_type_traits(type)->to_float;
+            if (!to_float) {
+                return false;
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(mtx);
+
+        misses.clear();
+        for (size_t i = 0; i < n_rows; ++i) {
+            const int32_t r = rows[i];
+            if (r < 0 || r >= n_rows_total) {
+                return false;
+            }
+            if (cache_slots > 0) {
+                const size_t cslot = cache_slot_for(r, cache_mask);
+                if (cache_tags[cslot] == r) {
+                    decode_row(cache_data.data() + cslot * row_bytes, dst_f32 + i * (size_t) ne0, type, ne0, to_float);
+                    continue;
+                }
+            }
+            misses.push_back({ r, i });
+        }
+
+        if (misses.empty()) {
+            return true;
+        }
+
+        std::sort(misses.begin(), misses.end(), [](const miss_ref & a, const miss_ref & b) {
+            return a.row_id < b.row_id;
+        });
+
+        uniqs.clear();
+        for (size_t i = 0; i < misses.size(); ) {
+            const int32_t r = misses[i].row_id;
+            size_t j = i + 1;
+            while (j < misses.size() && misses[j].row_id == r) {
+                ++j;
+            }
+            uniqs.push_back({ r, data_offs + (uint64_t) r * row_stride, i, j });
+            i = j;
+        }
+
+        const uint64_t align_mask = ~(uint64_t) (alignment - 1);
+        jobs.clear();
+        for (size_t i = 0; i < uniqs.size(); ) {
+            const uint64_t a_start = uniqs[i].file_pos & align_mask;
+            uint64_t a_end = (uniqs[i].file_pos + row_bytes + alignment - 1) & align_mask;
+            size_t j = i + 1;
+            while (j < uniqs.size()) {
+                const uint64_t next_end = (uniqs[j].file_pos + row_bytes + alignment - 1) & align_mask;
+                if (next_end - a_start > max_read_bytes) {
+                    break;
+                }
+                a_end = next_end;
+                ++j;
+            }
+            jobs.push_back({ a_start, (DWORD) (a_end - a_start), i, j });
+            i = j;
+        }
+
+        size_t next_job = 0;
+        size_t inflight = 0;
+        bool   io_ok    = true;
+
+        auto submit = [&](size_t s) -> bool {
+            if (next_job >= jobs.size()) {
+                return false;
+            }
+            const size_t jidx = next_job++;
+            const read_job & job = jobs[jidx];
+            const uniq_row & last_u = uniqs[job.uniq_end - 1];
+
+            slots[s].ov = {};
+            slots[s].ov.Offset     = (DWORD) (job.aligned_pos & 0xFFFFFFFFull);
+            slots[s].ov.OffsetHigh = (DWORD) (job.aligned_pos >> 32);
+            slots[s].job_idx       = jidx;
+            slots[s].req_end       = (uint32_t) ((last_u.file_pos - job.aligned_pos) + row_bytes);
+
+            BOOL ok = ReadFile(h_file, slab + s * max_read_bytes, job.read_len, nullptr, &slots[s].ov);
+            if (!ok && GetLastError() != ERROR_IO_PENDING) {
+                io_ok = false;
+                return false;
+            }
+            ++inflight;
+            return true;
+        };
+
+        const size_t initial = std::min(queue_depth, jobs.size());
+        for (size_t s = 0; s < initial && io_ok; ++s) {
+            submit(s);
+        }
+
+        OVERLAPPED_ENTRY done[64];
+        while (inflight > 0) {
+            ULONG n_done = 0;
+            if (!GetQueuedCompletionStatusEx(h_iocp, done, 64, &n_done, INFINITE, FALSE)) {
+                io_ok = false;
+                CancelIoEx(h_file, nullptr);
+                break;
+            }
+            for (ULONG k = 0; k < n_done; ++k) {
+                io_slot * sl = (io_slot *) done[k].lpOverlapped;
+                const size_t s = (size_t) (sl - slots.data());
+                --inflight;
+
+                if (io_ok) {
+                    if (done[k].dwNumberOfBytesTransferred < sl->req_end) {
+                        io_ok = false;
+                        CancelIoEx(h_file, nullptr);
+                        continue;
+                    }
+                    const read_job & job = jobs[sl->job_idx];
+                    const uint8_t * buf = slab + s * max_read_bytes;
+                    for (size_t ui = job.uniq_begin; ui < job.uniq_end; ++ui) {
+                        const uniq_row & u = uniqs[ui];
+                        const uint8_t * raw = buf + (u.file_pos - job.aligned_pos);
+                        if (cache_slots > 0) {
+                            const size_t cslot = cache_slot_for(u.row_id, cache_mask);
+                            cache_tags[cslot] = u.row_id;
+                            std::memcpy(cache_data.data() + cslot * row_bytes, raw, row_bytes);
+                        }
+                        for (size_t ri = u.ref_begin; ri < u.ref_end; ++ri) {
+                            decode_row(raw, dst_f32 + misses[ri].out_pos * (size_t) ne0, type, ne0, to_float);
+                        }
+                    }
+                    submit(s);
+                }
+            }
+        }
+
+        return io_ok;
+    }
+#else
+    impl(const char *, uint64_t, size_t, size_t, int64_t) {}
+    bool valid = false;
+    bool gather_f32(const int32_t *, size_t, ggml_type, int64_t, float *) { return false; }
+#endif
+};
+
+llama_lazy_row_reader::llama_lazy_row_reader(
+        const char * fname, uint64_t data_offs, size_t row_bytes, size_t row_stride, int64_t n_rows_total) :
+    pimpl(std::make_unique<impl>(fname, data_offs, row_bytes, row_stride, n_rows_total)) {}
+
+llama_lazy_row_reader::~llama_lazy_row_reader() = default;
+
+bool llama_lazy_row_reader::ok() const {
+    return pimpl && pimpl->valid;
+}
+
+bool llama_lazy_row_reader::gather_f32(
+        const int32_t * rows, size_t n_rows, ggml_type type, int64_t ne0, float * dst_f32) {
+    return pimpl && pimpl->gather_f32(rows, n_rows, type, ne0, dst_f32);
 }

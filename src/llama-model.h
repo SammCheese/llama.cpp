@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_lazy_row_reader;
 
 // available models
 enum llm_type {
@@ -1026,6 +1027,9 @@ struct llama_model {
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
+
+    // async direct-IO row reader for lazy per_layer_tok_embd on Windows
+    std::unique_ptr<llama_lazy_row_reader> ple_row_reader;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;

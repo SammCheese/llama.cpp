@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ggml.h"
+
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -94,3 +96,31 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// Async direct-IO row reader for lazy-mapped host embedding tables (e.g. PLE).
+struct llama_lazy_row_reader {
+    llama_lazy_row_reader(
+            const char * fname,
+            uint64_t     data_offs,
+            size_t       row_bytes,
+            size_t       row_stride,
+            int64_t      n_rows_total);
+    ~llama_lazy_row_reader();
+
+    llama_lazy_row_reader(const llama_lazy_row_reader &) = delete;
+    llama_lazy_row_reader & operator=(const llama_lazy_row_reader &) = delete;
+
+    bool ok() const;
+
+    // Gathers raw rows and converts them to F32 in dst_f32 [n_rows * ne0].
+    bool gather_f32(
+            const int32_t * rows,
+            size_t          n_rows,
+            ggml_type       type,
+            int64_t         ne0,
+            float *         dst_f32);
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};

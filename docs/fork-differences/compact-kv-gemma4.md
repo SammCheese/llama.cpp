@@ -1,0 +1,17 @@
+# Compact K=V Global KV Cache (Gemma 4 & Gemma 4 Assistant)
+
+[Back to Fork Differences Index](../fork-differences.md)
+
+Gemma 4 global attention layers share K and V projections (`wv == nullptr`) and apply partial RoPE only to a quarter of the head dimensions (`n_rot = n_embd_head_k_full / 4`, e.g. 128 of 512 dimensions), leaving the remaining 384 dimensions unrotated and identical between K and V.
+
+- **What changed:** Instead of storing separate full K and V cache tensors (`2 x 512 = 1024` values per KV head), global layers pack `[K_rot | V_unrot | V_rot]` (`512 + 128 = 640` values per KV head) into a single compact KV buffer (~37.5% global KV memory reduction).
+  - `K` views `[0..511]` (`[K_rot | V_unrot]`), and `V` views `[128..639]` (`[V_unrot | V_rot]`), sharing the unrotated middle slice directly in memory.
+  - Queries and attention outputs are permuted around attention so the mathematical result matches standard attention; unrotated query channels are scaled by `attn_k_norm` in FP32 while keeping `kq_scale = f_attention_scale` exact.
+- **Pre-permuted zero-overhead fast path (`*.attention.compact_kv_prepermuted`):**
+  - Optional GGUF boolean key (`LLM_KV_ATTENTION_COMPACT_KV_PREPERMUTED`, e.g. `gemma4.attention.compact_kv_prepermuted` / `gemma4-assistant.attention.compact_kv_prepermuted`) for GGUFs whose global `wq`/`wk` rows and `wo` columns are pre-permuted so rotated channels occupy `[0..n_rot-1]`.
+  - Eliminates all runtime Q and O permute `ggml_concat` ops, reduces KV packing to a single `ggml_concat(K_pos, Vcur[0..n_rot-1])`, makes `rope_freqs.weight` optional, and computes exact equivalent RoPE frequencies in `get_rope_params()` via `n_rot = n_embd_head_k_eq_v_rot` and `freq_base = powf(freq_base, n_rot / d_head)`.
+- **CUDA / ROCm FlashAttention support:** `ggml/src/ggml-cuda/fattn-common.cuh` detects overlapping offset K/V views (`ggml_cuda_fattn_is_overlapping_kv_view`) so quantized KV caches dequantize the compact buffer once into FP16 scratch space instead of duplicating K and V.
+- **Vulkan FlashAttention support:** `ggml/src/ggml-vulkan/ggml-vulkan.cpp` and `flash_attn{,_cm1,_cm1_flip,_cm2}.comp` pack misaligned K/V block offsets into `mask_n_head_log2` so quantized compact K=V caches (whose V view starts at non-power-of-two byte offsets like 136 B for `Q8_0` or 72 B for `Q4_0`) stay on GPU instead of falling back to CPU, and dequantize/copy overlapping compact KV views in a single pass during prefill (`use_dequant_kv`).
+- **Gemma 4 Assistant support:** `src/models/gemma4-assistant.cpp` applies the matching query/output permutation (or the zero-permute fast path when `compact_kv_prepermuted` is set) when cross-attending against a compact Gemma 4 global KV cache.
+- **Activation:** Automatic for compatible Gemma 4 models (`wv == nullptr && wqkv == nullptr`, and either `rope_freqs != nullptr` or `compact_kv_prepermuted == true` on global layers). Set `LLAMA_KV_COMPACT_DISABLE=1` to disable on unpermuted models.
+- **Modified files:** `src/llama-arch.h`, `src/llama-arch.cpp`, `src/llama-hparams.h`, `src/llama-model.h`, `src/llama-model.cpp`, `src/models/gemma4.cpp`, `src/models/gemma4-assistant.cpp`, `src/llama-kv-cache.h`, `src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.h`, `src/llama-kv-cache-iswa.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `ggml/src/ggml-cuda/fattn-common.cuh`, `ggml/src/ggml-vulkan/ggml-vulkan.cpp`.

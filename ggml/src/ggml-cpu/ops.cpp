@@ -8980,6 +8980,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * kv_rows = dst->src[5];
     const ggml_tensor * bias      = dst->src[6];
     const ggml_tensor * bias_idxs = dst->src[7];
+    const ggml_tensor * kv_bias   = dst->src[8];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9087,8 +9088,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
         // bias rows of this query and head, queries of all streams are flattened
-        const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
-        const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
+        const float   * bias_row    = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+        const int32_t * bins        = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
+        const float   * kv_bias_row = kv_bias   ? (const float   *) ((const char *) kv_bias->data   + (ik2 % kv_bias->ne[2])*kv_bias->nb[2] + (ik3 % kv_bias->ne[3])*kv_bias->nb[3]) : nullptr;
 
         // online softmax / attention
         // loop over n_kv and n_head_kv
@@ -9121,7 +9123,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 s = logit_softcap*tanhf(s);
             }
 
-            s += mv; // apply mask
+            s += mv + (kv_bias_row ? kv_bias_row[ik1] : 0.0f); // apply mask and kv_bias
 
             const float Mold = M;
 
@@ -9282,6 +9284,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
     const ggml_tensor * bias      = dst->src[6];
     const ggml_tensor * bias_idxs = dst->src[7];
+    const ggml_tensor * kv_bias   = dst->src[8];
     const int64_t n_bins = bias ? bias->ne[0] : 0;
 
     int ir = ir0;
@@ -9359,6 +9362,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             bool has_neg_inf = false;
 
             // skip the tile entirely if all the masks are -inf
+            const float * kv_bias_row = kv_bias ? (const float *) ((const char *) kv_bias->data + (ik2 % kv_bias->ne[2])*kv_bias->nb[2] + (ik3 % kv_bias->ne[3])*kv_bias->nb[3]) : nullptr;
             if (mask) {
                 bool can_skip = true;
                 has_neg_inf = (kv_tile < KV_TILE_SZ);
@@ -9372,8 +9376,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
                             m += bias_row[bins[ic + tk]];
                         }
-                        mask32[tq * KV_TILE_SZ + tk] = slope * m;
-                        if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
+                        float tot = slope * m;
+                        if (kv_bias_row && tot != -INFINITY) {
+                            tot += kv_bias_row[kv_row(ic + tk)];
+                        }
+                        mask32[tq * KV_TILE_SZ + tk] = tot;
+                        if (tot != -INFINITY) {
                             can_skip = false;
                         } else {
                             has_neg_inf = true;
@@ -9388,6 +9396,16 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 if (can_skip) {
                     continue;
                 }
+            } else if (kv_bias_row) {
+                for (int tq = 0; tq < tile_rows; tq++) {
+                    for (int tk = 0; tk < kv_tile; tk++) {
+                        mask32[tq * KV_TILE_SZ + tk] = kv_bias_row[kv_row(ic + tk)];
+                    }
+                    for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
+                        mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                    }
+                }
+                has_neg_inf = (kv_tile < KV_TILE_SZ);
             }
 
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
@@ -9429,7 +9447,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
-            if (mask) {
+            if (mask || kv_bias_row) {
                 const int n_kq = tile_rows * KV_TILE_SZ;
                 if (has_neg_inf) {
                     for (int i = 0; i < n_kq; i++) {

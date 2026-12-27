@@ -45,7 +45,8 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias) {
+        const fattn_bias_indexed bias,
+        const fattn_kv_bias kv_bias) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -118,6 +119,7 @@ static __global__ void flash_attn_ext_vec(
     V += s23*sequence + s22*(head / gqa_ratio);
 
     const half * maskh  = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head % ne32) + s31*ic0 : nullptr;
+    const float * kv_bias_h = kv_bias.for_head(head / gqa_ratio, sequence);
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
 
@@ -298,7 +300,9 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
+            const int k_row = use_kv_rows ? max(rows[k_VKQ_0 + i_KQ], 0) : (k_VKQ_0 + i_KQ);
+            const char * K_row = use_kv_rows ? K + int64_t(k_row)*s11 : K + i_KQ*s11;
+            const float kb = kv_bias_h ? kv_bias_h[k_row] : 0.0f;
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -313,6 +317,7 @@ static __global__ void flash_attn_ext_vec(
                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
                         sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
                     }
+                    sum += kb;
 
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                 }
@@ -328,7 +333,8 @@ static __global__ void flash_attn_ext_vec(
             if constexpr (bias_indexed) {
                 const int k = k_VKQ_0 + tid;
                 const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k);
-                KQ_reg[j] += slope*m;
+                const int k_row = use_kv_rows ? max(rows[k], 0) : k;
+                KQ_reg[j] += slope*m + (kv_bias_h ? kv_bias_h[k_row] : 0.0f);
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
 #pragma unroll
@@ -563,7 +569,7 @@ static __global__ void flash_attn_ext_vec(
               s11,  s12,  s13,
               s21,  s22,  s23,
               ne31, ne32, ne33,
-              s31,  s32,  s33, bias);
+              s31,  s32,  s33, bias, kv_bias);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }

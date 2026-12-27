@@ -1743,7 +1743,7 @@ void llama_kv_cache::ensure_kq_bias() {
         if (!cache) {
             continue;
         }
-        const uint32_t n_head = hparams.n_head(layer.il);
+        const uint32_t n_head_kv = hparams.n_head_kv(layer.il);
         const auto buft = layer_in_file(layer.il)
             ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
             : ggml_backend_buffer_get_type(cache->buffer);
@@ -1756,9 +1756,9 @@ void llama_kv_cache::ensure_kq_bias() {
             }
         }
 
-        layer.kq_bias = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, kv_size, n_head, n_stream);
+        layer.kq_bias = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, kv_size, n_head_kv, n_stream);
         ggml_format_name(layer.kq_bias, "cache_kq_bias_l%d", layer.il);
-        layer.kq_bias_host.assign(kv_size * n_head * n_stream, 0.0f);
+        layer.kq_bias_host.assign(kv_size * n_head_kv * n_stream, 0.0f);
     }
 
     for (auto & [buft, ctx] : ctx_map) {
@@ -1776,14 +1776,9 @@ void llama_kv_cache::set_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_i
     }
 
     const uint64_t kv_size   = get_size();
-    const uint32_t n_head    = hparams.n_head(il);
     const uint32_t n_head_kv = hparams.n_head_kv(il);
-    const uint32_t gqa       = n_head / n_head_kv;
 
-    for (uint32_t g = 0; g < gqa; ++g) {
-        const uint32_t h = h_kv * gqa + g;
-        layer.kq_bias_host[(size_t)(strm * n_head + h) * kv_size + cell_idx] = beta;
-    }
+    layer.kq_bias_host[(size_t)(strm * n_head_kv + h_kv) * kv_size + cell_idx] = beta;
     if (beta != 0.0f) {
         layer.kq_bias_active = true;
         kq_bias_any          = true;
@@ -1799,11 +1794,8 @@ float llama_kv_cache::get_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_
     }
 
     const uint64_t kv_size   = get_size();
-    const uint32_t n_head    = hparams.n_head(il);
     const uint32_t n_head_kv = hparams.n_head_kv(il);
-    const uint32_t gqa       = n_head / n_head_kv;
-    const uint32_t h         = h_kv * gqa;
-    return layer.kq_bias_host[(size_t)(strm * n_head + h) * kv_size + cell_idx];
+    return layer.kq_bias_host[(size_t)(strm * n_head_kv + h_kv) * kv_size + cell_idx];
 }
 
 void llama_kv_cache::zero_cell_kq_bias(uint32_t strm, uint32_t cell_idx) {
@@ -1815,9 +1807,9 @@ void llama_kv_cache::zero_cell_kq_bias(uint32_t strm, uint32_t cell_idx) {
         if (!layer.kq_bias_active || layer.kq_bias_host.empty()) {
             continue;
         }
-        const uint32_t n_head = hparams.n_head(layer.il);
-        for (uint32_t h = 0; h < n_head; ++h) {
-            float & ref = layer.kq_bias_host[(size_t)(strm * n_head + h) * kv_size + cell_idx];
+        const uint32_t n_head_kv = hparams.n_head_kv(layer.il);
+        for (uint32_t h_kv = 0; h_kv < n_head_kv; ++h_kv) {
+            float & ref = layer.kq_bias_host[(size_t)(strm * n_head_kv + h_kv) * kv_size + cell_idx];
             if (ref != 0.0f) {
                 ref = 0.0f;
                 kq_bias_dirty = true;
@@ -1848,16 +1840,16 @@ ggml_tensor * llama_kv_cache::get_kq_bias(ggml_context * ctx, int32_t il, uint32
         return nullptr;
     }
 
-    const uint64_t kv_size = get_size();
-    const uint32_t n_head  = hparams.n_head(il);
-    const uint32_t ns      = sinfo.s1 - sinfo.s0 + 1;
+    const uint64_t kv_size   = get_size();
+    const uint32_t n_head_kv = hparams.n_head_kv(il);
+    const uint32_t ns        = sinfo.s1 - sinfo.s0 + 1;
 
     return ggml_view_4d(ctx, layer.kq_bias,
-            n_kv, 1, n_head, ns,
+            n_kv, 1, n_head_kv, ns,
             kv_size * sizeof(float),
             kv_size * sizeof(float),
-            kv_size * n_head * sizeof(float),
-            kv_size * n_head * sizeof(float) * sinfo.s0);
+            kv_size * n_head_kv * sizeof(float),
+            kv_size * n_head_kv * sizeof(float) * sinfo.s0);
 }
 
 uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
@@ -1960,7 +1952,7 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(
 }
 
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
-    if (n_stream != 1 || kq_bias_any) {
+    if (n_stream != 1) {
         return 0;
     }
 

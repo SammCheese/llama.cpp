@@ -2348,6 +2348,11 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs);
 
+    // Per-key, per-KV-head additive logit bias [n_kv, 1, n_head_kv, n_stream_kv] in F32 (e.g. KV compaction beta).
+    GGML_API void ggml_flash_attn_ext_set_kv_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * kv_bias);
+
     GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
             "use ggml_flash_attn_ext_bias_is_indexed instead");
 

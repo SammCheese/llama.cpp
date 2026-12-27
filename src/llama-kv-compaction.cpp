@@ -472,9 +472,15 @@ bool llama_kv_qref_recorder::eval_cb(struct ggml_tensor * t, bool ask, void * us
         return true;
     }
 
-    const int32_t d_k    = (int32_t) q->ne[0];
-    const int32_t n_tok  = (int32_t) q->ne[1];
-    const int32_t n_head = (int32_t) q->ne[2];
+    const int32_t d_k       = (int32_t) q->ne[0];
+    const int32_t n_tok_sl  = (int32_t) q->ne[1];
+    const int32_t n_head    = (int32_t) q->ne[2];
+    const int32_t n_slices  = std::max<int32_t>(1, (int32_t) q->ne[3]);
+    const int32_t n_tok_all = n_tok_sl * n_slices;
+    // kv_rows can pad q to whole groups of n_tok_sl; clamp to actual ubatch token count
+    const int32_t n_tok     = (!rec->cur_pos.empty() && (int32_t) rec->cur_pos.size() < n_tok_all)
+        ? (int32_t) rec->cur_pos.size()
+        : n_tok_all;
     if (d_k <= 0 || n_tok <= 0 || n_head <= 0) {
         return true;
     }
@@ -485,7 +491,11 @@ bool llama_kv_qref_recorder::eval_cb(struct ggml_tensor * t, bool ask, void * us
     std::memcpy(&logit_softcap, (const float *) t->op_params + 2, sizeof(float));
 
     // Reuse persistent scratch buffer across callbacks to avoid heap allocations per token
-    const size_t max_off = (size_t) (d_k - 1) * q->nb[0] + (size_t) (n_tok - 1) * q->nb[1] + (size_t) (n_head - 1) * q->nb[2] + sizeof(float);
+    const size_t max_off = (size_t) (d_k - 1) * q->nb[0]
+                         + (size_t) (n_tok_sl - 1) * q->nb[1]
+                         + (size_t) (n_head - 1) * q->nb[2]
+                         + (size_t) (n_slices - 1) * q->nb[3]
+                         + sizeof(float);
     if (rec->raw_scratch.size() < max_off) {
         rec->raw_scratch.resize(max_off);
     }
@@ -551,10 +561,12 @@ bool llama_kv_qref_recorder::eval_cb(struct ggml_tensor * t, bool ask, void * us
 
     auto copy_tok_to_slot = [&](llama_kv_qref_layer & dst, int32_t tok, int32_t slot) {
         dst.slot_pos[slot] = (tok < (int32_t) rec->cur_pos.size()) ? rec->cur_pos[tok] : (fallback_pos0 + tok);
+        const int32_t sl = tok / n_tok_sl;
+        const int32_t ti = tok % n_tok_sl;
         float * out_tok = dst.data.data() + (size_t) slot * n_head * d_k;
         for (int32_t h = 0; h < n_head; ++h) {
             float * out_h = out_tok + (size_t) h * d_k;
-            const size_t base = (size_t) tok * q->nb[1] + (size_t) h * q->nb[2];
+            const size_t base = (size_t) ti * q->nb[1] + (size_t) h * q->nb[2] + (size_t) sl * q->nb[3];
             if (q->nb[0] == sizeof(float)) {
                 std::memcpy(out_h, rec->raw_scratch.data() + base, (size_t) d_k * sizeof(float));
             } else {

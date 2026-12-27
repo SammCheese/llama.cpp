@@ -44,6 +44,27 @@ struct fattn_bias_indexed {
     }
 };
 
+struct fattn_kv_bias {
+    const float * ptr; // [n_kv, 1, n_head_kv, n_stream_kv], F32 (nullptr if unused)
+    int64_t s2;        // stride in floats along head_kv
+    int64_t s3;        // stride in floats along stream_kv
+
+    __device__ __forceinline__ const float * for_head(int head_kv, int seq_kv) const {
+        return ptr ? ptr + int64_t(seq_kv)*s3 + int64_t(head_kv)*s2 : nullptr;
+    }
+};
+
+template<bool oob_check>
+static __device__ __forceinline__ float fattn_load_kv_bias(
+        const float * __restrict__ kv_bias_h, const int32_t * __restrict__ indices,
+        int k_VKQ_0, int k_local, int k_VKQ_sup) {
+    if (!kv_bias_h || (oob_check && k_local >= k_VKQ_sup)) {
+        return 0.0f;
+    }
+    const int k_row = indices ? max(indices[k_VKQ_0 + k_local], 0) : (k_VKQ_0 + k_local);
+    return kv_bias_h[k_row];
+}
+
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
 static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
@@ -72,7 +93,8 @@ using fattn_kernel_t = void (*)(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias);
+        const fattn_bias_indexed bias,
+        const fattn_kv_bias kv_bias);
 
 template <typename T_src, typename T_dst>
 using fattn_load_tile_t = void (*)(
@@ -822,6 +844,7 @@ void launch_fattn(
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
+    const ggml_tensor * kv_bias_t = dst->src[8];
 
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
@@ -1153,7 +1176,10 @@ void launch_fattn(
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
                            bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
-                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
+                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)},
+        fattn_kv_bias{kv_bias_t ? (const float *) kv_bias_t->data : nullptr,
+                      kv_bias_t && kv_bias_t->ne[2] > 1 ? int64_t(kv_bias_t->nb[2] / sizeof(float)) : 0,
+                      kv_bias_t && !kv_rows && kv_bias_t->ne[3] > 1 ? int64_t(kv_bias_t->nb[3] / sizeof(float)) : 0}
     );
     CUDA_CHECK(cudaGetLastError());
 

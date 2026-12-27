@@ -3566,24 +3566,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
-        if (kv_bias) {
-            GGML_ASSERT(kv_rows == nullptr);
-            ggml_tensor * kq_mask_f32 = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
-            ggml_tensor * mask_rep    = ggml_repeat_4d(ctx0, kq_mask_f32, kq_mask->ne[0], kq_mask->ne[1], q->ne[2], kq_mask->ne[3]);
-            ggml_tensor * mask_tot    = ggml_add(ctx0, mask_rep, kv_bias);
-            if (bias && bias_idxs) {
-                ggml_format_name(bias, "fbias-%d", il);
-                ggml_tensor * bias_table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
-                ggml_tensor * bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
-                bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
-                bias_dense = ggml_permute(ctx0, bias_dense, 2, 0, 1, 3);
-                mask_tot   = ggml_add(ctx0, mask_tot, bias_dense);
-                bias       = nullptr;
-                bias_idxs  = nullptr;
-            }
-            kq_mask = ggml_cast(ctx0, mask_tot, GGML_TYPE_F16);
-        }
-
         if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
@@ -3600,6 +3582,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
+        ggml_flash_attn_ext_set_kv_bias(cur, kv_bias);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
@@ -3627,8 +3610,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
     } else {
         if (kv_bias) {
+            ggml_tensor * kb = kv_bias;
+            if (kb->ne[2] != q->ne[2] && kb->ne[2] > 1) {
+                const int64_t gqa = q->ne[2] / kb->ne[2];
+                kb = ggml_repeat_4d(ctx0, kb, kb->ne[0], gqa, kb->ne[2], kb->ne[3]);
+                kb = ggml_reshape_4d(ctx0, kb, kb->ne[0], 1, q->ne[2], kb->ne[3]);
+            }
             ggml_tensor * mask_rep = ggml_repeat_4d(ctx0, kq_mask, kq_mask->ne[0], kq_mask->ne[1], q->ne[2], kq_mask->ne[3]);
-            kq_mask = ggml_add(ctx0, mask_rep, kv_bias);
+            kq_mask = ggml_add(ctx0, mask_rep, kb);
         }
         // add the bias to the mask
         if (bias) {

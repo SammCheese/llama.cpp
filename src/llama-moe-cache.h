@@ -187,6 +187,7 @@ public:
 
     bool   empty() const;
     bool   is_borrowed() const;
+    bool   restore_failed() const;
     int64_t max_cached_tokens() const;
 
     void borrow_release();

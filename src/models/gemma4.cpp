@@ -892,8 +892,10 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         {
             ggml_tensor * m_full = inp_attn->self_attn_mask.raw;
             ggml_tensor * m_swa  = inp_attn->self_attn_mask_swa.raw;
-            inp_attn_br.self_attn_mask.raw     = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, m_full, m_full->ne[0], m_full->ne[1], par_B, 1), m_full->ne[0], m_full->ne[1] * par_B, 1, 1);
-            inp_attn_br.self_attn_mask_swa.raw = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, m_swa,  m_swa->ne[0],  m_swa->ne[1],  par_B, 1), m_swa->ne[0],  m_swa->ne[1]  * par_B, 1, 1);
+            inp_attn_br.self_attn_mask.rows     = nullptr;
+            inp_attn_br.self_attn_mask_swa.rows = nullptr;
+            inp_attn_br.self_attn_mask.raw      = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, m_full, m_full->ne[0], m_full->ne[1], par_B, m_full->ne[3]), m_full->ne[0], m_full->ne[1] * par_B, 1, m_full->ne[3]);
+            inp_attn_br.self_attn_mask_swa.raw  = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, m_swa,  m_swa->ne[0],  m_swa->ne[1],  par_B, m_swa->ne[3]),  m_swa->ne[0],  m_swa->ne[1]  * par_B, 1, m_swa->ne[3]);
         }
 
         const float w0 = cparams.parallel_anchor_weight;
@@ -1012,6 +1014,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         ggml_tensor * h_stack = nullptr;
         for (int64_t m = 0; m < n_m; ++m) {
             ggml_tensor * hm = dola_h[m];
+            if (prune_shared) {
+                hm = ggml_get_rows(ctx0, hm, inp_prune_keep);
+            }
             if (hm->ne[1] != n_out) {
                 GGML_ASSERT(inp_out_ids != nullptr);
                 hm = ggml_get_rows(ctx0, hm, inp_out_ids);

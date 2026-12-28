@@ -27,35 +27,45 @@ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur
         return cur;
     }
 
+    const ggml_type orig_type = cur->type;
+    ggml_tensor * work = (orig_type == GGML_TYPE_F32) ? cur : ggml_cast(ctx, cur, GGML_TYPE_F32);
+    ggml_tensor * out  = nullptr;
+
     switch (mode) {
         case LLAMA_CVEC_MODE_REL_NORM_PRESERVING: {
             // scale steering relative to ||h|| so rotation angle is invariant to layer_output_scale
-            ggml_tensor * h_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, cur)));
-            ggml_tensor * scaled_dir = ggml_mul(ctx, ggml_repeat(ctx, layer_dir, cur), h_norm);
-            ggml_tensor * steered = ggml_add(ctx, cur, scaled_dir);
+            ggml_tensor * h_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, work)));
+            ggml_tensor * scaled_dir = ggml_mul(ctx, ggml_repeat(ctx, layer_dir, work), h_norm);
+            ggml_tensor * steered = ggml_add(ctx, work, scaled_dir);
             ggml_tensor * steered_unit = ggml_l2_norm(ctx, steered, 1e-6f);
-            return ggml_mul(ctx, steered_unit, h_norm);
+            out = ggml_mul(ctx, steered_unit, h_norm);
+            break;
         }
         case LLAMA_CVEC_MODE_NORM_PRESERVING: {
-            ggml_tensor * h_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, cur)));
-            ggml_tensor * steered = ggml_add(ctx, cur, layer_dir);
+            ggml_tensor * h_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, work)));
+            ggml_tensor * steered = ggml_add(ctx, work, layer_dir);
             ggml_tensor * steered_unit = ggml_l2_norm(ctx, steered, 1e-6f);
-            return ggml_mul(ctx, steered_unit, h_norm);
+            out = ggml_mul(ctx, steered_unit, h_norm);
+            break;
         }
         case LLAMA_CVEC_MODE_CLAMPED: {
             // push along unit(layer_dir) only up to ||layer_dir||
             ggml_tensor * v_hat = ggml_l2_norm(ctx, layer_dir, 1e-6f);
             ggml_tensor * v_norm = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, layer_dir)));
-            ggml_tensor * proj = ggml_sum_rows(ctx, ggml_mul(ctx, cur, v_hat));
+            ggml_tensor * proj = ggml_sum_rows(ctx, ggml_mul(ctx, work, v_hat));
             ggml_tensor * neg_delta = ggml_sub(ctx, proj, v_norm);
             ggml_tensor * delta = ggml_scale(ctx, ggml_clamp(ctx, neg_delta, -1e30f, 0.0f), -1.0f);
-            ggml_tensor * v_hat_rep = ggml_repeat(ctx, v_hat, cur);
-            return ggml_add(ctx, cur, ggml_mul(ctx, v_hat_rep, delta));
+            ggml_tensor * v_hat_rep = ggml_repeat(ctx, v_hat, work);
+            out = ggml_add(ctx, work, ggml_mul(ctx, v_hat_rep, delta));
+            break;
         }
         case LLAMA_CVEC_MODE_ADD:
         default:
-            return ggml_add(ctx, cur, layer_dir);
+            out = ggml_add(ctx, work, layer_dir);
+            break;
     }
+
+    return (orig_type == GGML_TYPE_F32) ? out : ggml_cast(ctx, out, orig_type);
 }
 
 uint32_t llama_adapter_cvec::get_n_nodes() const {
@@ -69,11 +79,11 @@ uint32_t llama_adapter_cvec::get_n_nodes() const {
     }
     const uint32_t n_active = (uint32_t) (hi - lo + 1);
     switch (mode) {
-        case LLAMA_CVEC_MODE_REL_NORM_PRESERVING: return 10u * n_active;
-        case LLAMA_CVEC_MODE_NORM_PRESERVING:     return 8u * n_active;
+        case LLAMA_CVEC_MODE_REL_NORM_PRESERVING: return 12u * n_active;
+        case LLAMA_CVEC_MODE_NORM_PRESERVING:     return 10u * n_active;
         case LLAMA_CVEC_MODE_CLAMPED:             return 16u * n_active;
         case LLAMA_CVEC_MODE_ADD:
-        default:                                  return 2u * n_active;
+        default:                                  return 4u * n_active;
     }
 }
 

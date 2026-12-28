@@ -1340,6 +1340,9 @@ struct llama_lazy_row_reader::impl {
         if (!valid || !rows || !dst_f32 || n_rows == 0) {
             return valid && n_rows == 0;
         }
+        if (ne0 <= 0 || ggml_row_size(type, ne0) != row_bytes) {
+            return false;
+        }
 
         ggml_to_float_t to_float = nullptr;
         if (type != GGML_TYPE_F32) {
@@ -1408,6 +1411,8 @@ struct llama_lazy_row_reader::impl {
         size_t inflight = 0;
         bool   io_ok    = true;
 
+        std::vector<uint8_t> slot_active(queue_depth, 0);
+
         auto submit = [&](size_t s) -> bool {
             if (next_job >= jobs.size()) {
                 return false;
@@ -1427,6 +1432,7 @@ struct llama_lazy_row_reader::impl {
                 io_ok = false;
                 return false;
             }
+            slot_active[s] = 1;
             ++inflight;
             return true;
         };
@@ -1442,11 +1448,20 @@ struct llama_lazy_row_reader::impl {
             if (!GetQueuedCompletionStatusEx(h_iocp, done, 64, &n_done, INFINITE, FALSE)) {
                 io_ok = false;
                 CancelIoEx(h_file, nullptr);
+                // drain cancelled IRPs before returning so OVERLAPPED / slab stay valid
+                for (size_t s = 0; s < queue_depth; ++s) {
+                    if (slot_active[s]) {
+                        DWORD dummy = 0;
+                        GetOverlappedResult(h_file, &slots[s].ov, &dummy, TRUE);
+                        slot_active[s] = 0;
+                    }
+                }
                 break;
             }
             for (ULONG k = 0; k < n_done; ++k) {
                 io_slot * sl = (io_slot *) done[k].lpOverlapped;
                 const size_t s = (size_t) (sl - slots.data());
+                slot_active[s] = 0;
                 --inflight;
 
                 if (io_ok) {

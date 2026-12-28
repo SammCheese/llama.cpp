@@ -4408,7 +4408,7 @@ struct llama_sampler_adhd {
     const bool                 safe;
           uint32_t             seed_cur;
 
-    std::vector<uint16_t>      tok_flags;
+    std::shared_ptr<const std::vector<uint16_t>> tok_flags;
     std::vector<uint8_t>       recent_counts;
     ring_buffer<llama_token>   recent_ring;
 
@@ -4552,8 +4552,8 @@ static void llama_sampler_adhd_accept(struct llama_sampler * smpl, llama_token t
     ctx->focus_state = std::clamp(0.90f * ctx->focus_state + 0.42f * ndist(ctx->rng), -1.0f, 1.0f);
 
     uint16_t f = 0;
-    if (token >= 0 && (size_t) token < ctx->tok_flags.size()) {
-        f = ctx->tok_flags[token];
+    if (token >= 0 && (size_t) token < ctx->tok_flags->size()) {
+        f = (*ctx->tok_flags)[token];
     }
 
     if (f & LLAMA_ADHD_TOK_OPEN_PAREN) {
@@ -4659,7 +4659,8 @@ static void llama_sampler_adhd_apply(struct llama_sampler * smpl, llama_token_da
         : 0.0f;
 
     std::normal_distribution<float> ndist(0.0f, 1.0f);
-    const size_t n_flags = ctx->tok_flags.size();
+    const auto & tok_flags = *ctx->tok_flags;
+    const size_t n_flags   = tok_flags.size();
 
     for (size_t i = 0; i < cur_p->size; ++i) {
         const float orig = cur_p->data[i].logit;
@@ -4668,7 +4669,7 @@ static void llama_sampler_adhd_apply(struct llama_sampler * smpl, llama_token_da
         }
 
         const llama_token id = cur_p->data[i].id;
-        const uint16_t f = (id >= 0 && (size_t) id < n_flags) ? ctx->tok_flags[id] : 0;
+        const uint16_t f = (id >= 0 && (size_t) id < n_flags) ? tok_flags[id] : 0;
 
         // never warm up or jitter control tokens so chat tags cannot leak mid-sentence
         if (f & LLAMA_ADHD_TOK_CONTROL) {
@@ -4728,25 +4729,47 @@ static void llama_sampler_adhd_reset(struct llama_sampler * smpl) {
     ctx->after_clause_break = false;
 }
 
+static void llama_sampler_adhd_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    const auto * s = (const llama_sampler_adhd *) src->ctx;
+    auto       * d = (llama_sampler_adhd *) dst->ctx;
+    d->seed_cur           = s->seed_cur;
+    d->recent_counts      = s->recent_counts;
+    d->recent_ring        = s->recent_ring;
+    d->n_generated        = s->n_generated;
+    d->boredom            = s->boredom;
+    d->focus_state        = s->focus_state;
+    d->last_top1_p        = s->last_top1_p;
+    d->tangent_cooldown   = s->tangent_cooldown;
+    d->paren_depth        = s->paren_depth;
+    d->after_sentence_end = s->after_sentence_end;
+    d->after_clause_break = s->after_clause_break;
+    d->rng                = s->rng;
+}
+
 static struct llama_sampler * llama_sampler_adhd_clone(const struct llama_sampler * smpl) {
     const auto * ctx = (const llama_sampler_adhd *) smpl->ctx;
-    auto * result = ctx->safe
-        ? llama_sampler_init_adhd_safe(ctx->vocab, ctx->strength, ctx->seed)
-        : llama_sampler_init_adhd(ctx->vocab, ctx->strength, ctx->seed);
-    auto * dst = (llama_sampler_adhd *) result->ctx;
-    dst->seed_cur           = ctx->seed_cur;
-    dst->recent_counts      = ctx->recent_counts;
-    dst->recent_ring        = ctx->recent_ring;
-    dst->n_generated        = ctx->n_generated;
-    dst->boredom            = ctx->boredom;
-    dst->focus_state        = ctx->focus_state;
-    dst->last_top1_p        = ctx->last_top1_p;
-    dst->tangent_cooldown   = ctx->tangent_cooldown;
-    dst->paren_depth        = ctx->paren_depth;
-    dst->after_sentence_end = ctx->after_sentence_end;
-    dst->after_clause_break = ctx->after_clause_break;
-    dst->rng                = ctx->rng;
-    return result;
+    return llama_sampler_init(
+        /* .iface = */ smpl->iface,
+        /* .ctx   = */ new llama_sampler_adhd {
+            /* .vocab              = */ ctx->vocab,
+            /* .strength           = */ ctx->strength,
+            /* .seed               = */ ctx->seed,
+            /* .safe               = */ ctx->safe,
+            /* .seed_cur           = */ ctx->seed_cur,
+            /* .tok_flags          = */ ctx->tok_flags,
+            /* .recent_counts      = */ ctx->recent_counts,
+            /* .recent_ring        = */ ctx->recent_ring,
+            /* .n_generated        = */ ctx->n_generated,
+            /* .boredom            = */ ctx->boredom,
+            /* .focus_state        = */ ctx->focus_state,
+            /* .last_top1_p        = */ ctx->last_top1_p,
+            /* .tangent_cooldown   = */ ctx->tangent_cooldown,
+            /* .paren_depth        = */ ctx->paren_depth,
+            /* .after_sentence_end = */ ctx->after_sentence_end,
+            /* .after_clause_break = */ ctx->after_clause_break,
+            /* .rng                = */ ctx->rng,
+        }
+    );
 }
 
 static void llama_sampler_adhd_free(struct llama_sampler * smpl) {
@@ -4765,7 +4788,7 @@ static struct llama_sampler_i llama_sampler_adhd_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_adhd_copy_state,
 };
 
 static struct llama_sampler * llama_sampler_init_adhd_impl(
@@ -4779,8 +4802,8 @@ static struct llama_sampler * llama_sampler_init_adhd_impl(
 
     const float clamped = std::clamp(strength, 0.0f, 2.0f);
     const uint32_t seed_cur = get_rng_seed(seed);
-    auto flags = llama_sampler_adhd_build_flags(vocab);
-    const size_t n_vocab = flags.size();
+    auto flags = std::make_shared<std::vector<uint16_t>>(llama_sampler_adhd_build_flags(vocab));
+    const size_t n_vocab = flags->size();
 
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_adhd_i,

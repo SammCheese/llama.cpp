@@ -35,7 +35,8 @@ static llama_quant_gpu_supports_fn g_quant_gpu_supports = nullptr;
 static void llama_quant_gpu_init() {
     static std::once_flag once;
     std::call_once(once, []() {
-        if (getenv("LLAMA_QUANT_NO_GPU")) {
+        const char * no_gpu = getenv("LLAMA_QUANT_NO_GPU");
+        if (no_gpu && atoi(no_gpu) != 0) {
             LLAMA_LOG_INFO("%s: LLAMA_QUANT_NO_GPU set, quantizing on the CPU\n", __func__);
             return;
         }

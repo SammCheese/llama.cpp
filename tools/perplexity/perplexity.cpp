@@ -440,18 +440,28 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
 }
 
 // --tokens-file: raw int32 token ids
-static std::vector<llama_token> read_tokens_file(const std::string & path) {
+static std::vector<llama_token> read_tokens_file(const std::string & path, const llama_vocab * vocab) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
         throw std::runtime_error("cannot open --tokens-file " + path);
     }
     const std::streamsize n = f.tellg();
-    if (n % (std::streamsize) sizeof(llama_token) != 0) {
-        throw std::runtime_error("--tokens-file " + path + ": size is not a multiple of 4");
+    if (n < 0 || n % (std::streamsize) sizeof(llama_token) != 0) {
+        throw std::runtime_error("--tokens-file " + path + ": invalid size or not a multiple of 4");
     }
-    std::vector<llama_token> tokens(n / sizeof(llama_token));
+    std::vector<llama_token> tokens((size_t) n / sizeof(llama_token));
     f.seekg(0);
-    f.read(reinterpret_cast<char *>(tokens.data()), n);
+    if (n > 0 && !f.read(reinterpret_cast<char *>(tokens.data()), n)) {
+        throw std::runtime_error("--tokens-file " + path + ": read failed");
+    }
+    if (vocab) {
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] < 0 || tokens[i] >= n_vocab) {
+                throw std::runtime_error("--tokens-file " + path + ": token id out of vocab range");
+            }
+        }
+    }
     LOG_INF("%s: %zu tokens from %s\n", __func__, tokens.size(), path.c_str());
     return tokens;
 }
@@ -488,7 +498,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     LOG_INF("%s: tokenizing the input ..\n", __func__);
 
     std::vector<llama_token> tokens = params.tokens_file.empty() ? common_tokenize(ctx, params.prompt, true)
-                                                                 : read_tokens_file(params.tokens_file);
+                                                                 : read_tokens_file(params.tokens_file, vocab);
 
     auto tim2 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenization took %g ms\n",__func__,1e-3*std::chrono::duration_cast<std::chrono::microseconds>(tim2-tim1).count());

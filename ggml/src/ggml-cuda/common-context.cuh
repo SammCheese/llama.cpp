@@ -331,6 +331,7 @@ struct ggml_backend_cuda_context {
         int64_t      ne[4]         = {};
         size_t       nb[4]         = {};
         size_t       buf_size      = 0;
+        uint64_t     alloc_gen     = 0;
         bool         is_mmq        = false;
         bool         valid         = false;
 
@@ -354,6 +355,7 @@ struct ggml_backend_cuda_context {
             if (buf.get() == nullptr || buf.actual_size < req_bytes) {
                 buf.free();
                 buf.alloc(p, req_bytes);
+                alloc_gen++;
             }
             return buf.get();
         }

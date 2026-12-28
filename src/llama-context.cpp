@@ -392,6 +392,10 @@ llama_context::llama_context(
     cparams.vision_attn_bias       = std::clamp(params.vision_attn_bias, -10.0f, 10.0f);
     cparams.vision_swa_pin         = params.vision_swa_pin;
     cparams.vision_vcd_alpha       = is_aux_ctx ? 0.0f : std::clamp(params.vision_vcd_alpha, 0.0f, 3.0f);
+    if (cparams.vision_vcd_alpha > 0.0f && (llm_arch_is_hybrid(model.arch) || llm_arch_is_recurrent(model.arch))) {
+        LLAMA_LOG_WARN("%s: disabling vision VCD on hybrid/recurrent architecture '%s'\n", __func__, llm_arch_name(model.arch));
+        cparams.vision_vcd_alpha = 0.0f;
+    }
     cparams.vision_vcd_beta        = std::clamp(params.vision_vcd_beta, 1e-4f, 1.0f);
     cparams.ffn_sparse_energy      = is_aux_ctx ? 0.0f : std::clamp(params.ffn_sparse_energy, 0.0f, 1.0f);
 
@@ -487,7 +491,10 @@ llama_context::llama_context(
         cparams.fused_kv_rows = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
-        if (!LLAMA_KV_ROWS_DISABLE && !cparams.vision_swa_pin && cparams.vision_vcd_alpha == 0.0f) {
+        const bool parallel_layers_active = cparams.parallel_layer_start >= 0 &&
+                                            cparams.parallel_layer_end >= cparams.parallel_layer_start &&
+                                            cparams.parallel_n_branches >= 2;
+        if (!LLAMA_KV_ROWS_DISABLE && !cparams.vision_swa_pin && cparams.vision_vcd_alpha == 0.0f && !parallel_layers_active) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
             cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
@@ -2879,7 +2886,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 /*.parallel   =*/ cparams.pipeline_parallel,
                 /*.op_offload =*/ cparams.op_offload,
             });
-        } else if (!want_borrow && dense_cache->is_borrowed()) {
+        } else if (!want_borrow && dense_cache->is_borrowed() && !dense_cache->restore_failed()) {
             if (sched) {
                 ggml_backend_sched_synchronize(sched.get());
             }
@@ -3252,27 +3259,38 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 static void apply_vcd_contrast(float * lg, const float * lb, const llama_vocab & vocab, float alpha, float beta) {
     const int64_t n_vocab = vocab.n_tokens();
     float max_g = -1e30f;
-    float max_b = -1e30f;
     for (int64_t v = 0; v < n_vocab; ++v) {
         if (lg[v] > max_g) {
             max_g = lg[v];
         }
+    }
+    float max_b = -1e30f;
+    for (int64_t v = 0; v < n_vocab; ++v) {
         if (lb[v] > max_b) {
             max_b = lb[v];
         }
     }
 
+    // exp(-24) ~ 3.8e-11, so logits more than 24 below max contribute < 1e-5 to sum_exp
+    const float cut_g = max_g - 24.0f;
+    const float cut_b = max_b - 24.0f;
     double sum_g = 0.0;
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        if (lg[v] > cut_g) {
+            sum_g += (double) expf(lg[v] - max_g);
+        }
+    }
     double sum_b = 0.0;
     for (int64_t v = 0; v < n_vocab; ++v) {
-        sum_g += std::exp((double) (lg[v] - max_g));
-        sum_b += std::exp((double) (lb[v] - max_b));
+        if (lb[v] > cut_b) {
+            sum_b += (double) expf(lb[v] - max_b);
+        }
     }
 
-    const float lse_g    = max_g + (float) std::log(std::max(sum_g, 1e-30));
-    const float lse_b    = max_b + (float) std::log(std::max(sum_b, 1e-30));
-    const float log_beta = std::log(std::clamp(beta, 1e-4f, 1.0f));
-    const float cutoff   = (max_g - lse_g) + log_beta;
+    const float lse_g     = max_g + (float) std::log(std::max(sum_g, 1e-30));
+    const float lse_b     = max_b + (float) std::log(std::max(sum_b, 1e-30));
+    const float log_beta  = std::log(std::clamp(beta, 1e-4f, 1.0f));
+    const float lg_cutoff = max_g + log_beta;
 
     // Soft-clamp per-token contrast so hard image-masking outliers cannot hijack confident tokens,
     // and re-normalize the plausible subset back to its grounded probability mass so control/EOG
@@ -3286,26 +3304,31 @@ static void apply_vcd_contrast(float * lg, const float * lb, const llama_vocab &
     float  max_c  = -1e30f;
 
     for (int64_t v = 0; v < n_vocab; ++v) {
-        const float lp_g = lg[v] - lse_g;
-        if (lp_g < cutoff || vocab.is_control((llama_token) v) || vocab.is_eog((llama_token) v)) {
-            lg[v] = lp_g;
-        } else {
-            const float lp_b  = lb[v] - lse_b;
-            const float delta = max_delta * std::tanh((lp_g - lp_b) / max_delta);
-            const float c     = lp_g + alpha * delta;
-            lg[v] = c;
-            mass_g += std::exp((double) lp_g);
-            if (c > max_c) {
-                max_c = c;
-            }
+        if (lg[v] >= lg_cutoff && !vocab.is_control((llama_token) v) && !vocab.is_eog((llama_token) v)) {
             plaus_idx.push_back((int32_t) v);
+        }
+    }
+
+    for (int64_t v = 0; v < n_vocab; ++v) {
+        lg[v] -= lse_g;
+    }
+
+    for (int32_t v : plaus_idx) {
+        const float lp_g  = lg[v];
+        const float lp_b  = lb[v] - lse_b;
+        const float delta = max_delta * tanhf((lp_g - lp_b) / max_delta);
+        const float c     = lp_g + alpha * delta;
+        lg[v] = c;
+        mass_g += (double) expf(lp_g);
+        if (c > max_c) {
+            max_c = c;
         }
     }
 
     if (!plaus_idx.empty() && mass_g > 0.0) {
         double sum_c = 0.0;
         for (int32_t v : plaus_idx) {
-            sum_c += std::exp((double) (lg[v] - max_c));
+            sum_c += (double) expf(lg[v] - max_c);
         }
         const float lse_c = max_c + (float) std::log(std::max(sum_c, 1e-30));
         const float shift = (float) std::log(mass_g) - lse_c;

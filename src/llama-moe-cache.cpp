@@ -4245,8 +4245,9 @@ struct llama_dense_cache::impl {
     std::unordered_map<const ggml_tensor *, ggml_tensor *> host_to_dev;
     ggml_context_ptr           ctx;
     ggml_backend_buffer_ptr    buf;
-    size_t                     buf_size = 0;
-    bool                       borrowed = false;
+    size_t                     buf_size      = 0;
+    bool                       borrowed      = false;
+    bool                       restore_oom   = false;
 
     void alloc_and_upload() {
         if (host_weights.empty() || backend == nullptr || buft == nullptr) {
@@ -4270,17 +4271,20 @@ struct llama_dense_cache::impl {
             dev_weights.push_back(dw);
             host_to_dev[hw] = dw;
         }
+        const size_t req_bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
         buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
         if (!buf) {
             ctx.reset();
             host_to_dev.clear();
-            buf_size = 0;
-            borrowed = true;
-            LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB borrowable VRAM buffer\n", __func__, buf_size / 1024.0 / 1024.0);
+            buf_size    = 0;
+            borrowed    = true;
+            restore_oom = true;
+            LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB borrowable VRAM buffer\n", __func__, req_bytes / 1024.0 / 1024.0);
             return;
         }
         ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        buf_size = ggml_backend_buffer_get_size(buf.get());
+        buf_size    = ggml_backend_buffer_get_size(buf.get());
+        restore_oom = false;
 
         for (size_t i = 0; i < host_weights.size(); ++i) {
             if (!ggml_backend_tensor_copy_weight_async(backend, host_weights[i], dev_weights[i])) {
@@ -4385,11 +4389,16 @@ bool llama_dense_cache::is_borrowed() const {
     return pimpl->borrowed;
 }
 
+bool llama_dense_cache::restore_failed() const {
+    return pimpl->restore_oom;
+}
+
 int64_t llama_dense_cache::max_cached_tokens() const {
     return 15;
 }
 
 void llama_dense_cache::borrow_release() {
+    pimpl->restore_oom = false;
     if (pimpl->borrowed || !pimpl->buf) {
         return;
     }

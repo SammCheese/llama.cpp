@@ -179,6 +179,13 @@ bool common_da_state::feed_token(const std::string & piece) {
             break;
         }
 
+        // if a bare '<' (e.g. math comparison) precedes another '<' before '>', advance to the inner '<'
+        const size_t next_lt = scan_buf.find('<', 1);
+        if (next_lt != std::string::npos && next_lt < gt) {
+            scan_buf.erase(0, next_lt);
+            continue;
+        }
+
         const std::string inner = to_lower_ascii(scan_buf.substr(1, gt - 1));
 
         // trim leading/trailing ASCII whitespace

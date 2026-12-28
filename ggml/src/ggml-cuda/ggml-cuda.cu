@@ -2998,12 +2998,15 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    bool res = false;
-
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (cgraph->uid != 0 &&
+    // a reallocated q8_1 cache invalidates device pointers baked into previously captured CUDA graphs
+    const bool q8_1_changed = graph->q8_1_alloc_gen != cuda_ctx->q8_1_cache.alloc_gen;
+    bool res = q8_1_changed;
+
+    if (!q8_1_changed &&
+        cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -3013,6 +3016,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     }
 
     graph->uid = cgraph->uid;
+    graph->q8_1_alloc_gen = cuda_ctx->q8_1_cache.alloc_gen;
 
     // Check if the graph size has changed
     if ((int)graph->node_props.size() != cgraph->n_nodes) {
@@ -3185,6 +3189,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     };
 
     while (!graph_evaluated_or_captured) {
+        [[maybe_unused]] uint64_t q8_1_gen_before = 0;
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
@@ -3269,6 +3274,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
             };
 
+            q8_1_gen_before = cuda_ctx->q8_1_cache.alloc_gen;
             cuda_ctx->q8_1_cache.invalidate();
             cuda_ctx->q8_1_cache_enabled = true;
 
@@ -3394,6 +3400,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
             }
             graph->instances.resize(n_chunks);
+            // if q8_1_cache grew mid-capture, force a clean re-capture on the next call with the settled buffer
+            graph->q8_1_alloc_gen = (cuda_ctx->q8_1_cache.alloc_gen == q8_1_gen_before) ? q8_1_gen_before : 0;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);

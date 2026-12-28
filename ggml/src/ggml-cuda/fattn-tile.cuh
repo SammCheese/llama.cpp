@@ -552,7 +552,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         const int k_VKQ_max,
         const int col_Q_0,
         const fattn_bias_indexed bias,
-        const float * const __restrict__ kv_bias_h,
+        const float * const GGML_CUDA_RESTRICT kv_bias_h,
         const int32_t * const __restrict__ rows) {
     constexpr int cpy_nb = 16;
     constexpr int cpy_ne = cpy_nb / 4;

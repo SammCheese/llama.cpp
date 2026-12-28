@@ -217,7 +217,8 @@ llama_kv_cache::llama_kv_cache(
                 map_layer_ids[il] = layers.size();
 
                 layers.push_back(layer_share);
-                layers.back().il = il;
+                layers.back().il       = il;
+                layers.back().il_share = il_share;
 
                 continue;
             }
@@ -634,12 +635,18 @@ void llama_kv_cache::clear(bool data) {
         for (auto & layer : layers) {
             std::fill(layer.kq_bias_host.begin(), layer.kq_bias_host.end(), 0.0f);
             layer.kq_bias_active = false;
+            layer.kq_bias_dirty  = false;
             if (layer.kq_bias && layer.kq_bias->buffer) {
                 ggml_backend_tensor_set(layer.kq_bias, layer.kq_bias_host.data(), 0, ggml_nbytes(layer.kq_bias));
             }
         }
-        kq_bias_any   = false;
-        kq_bias_dirty = false;
+        for (auto & mask : kq_bias_cell_mask) {
+            std::fill(mask.begin(), mask.end(), 0);
+        }
+        std::fill(kq_bias_cell_count.begin(), kq_bias_cell_count.end(), 0);
+        kq_bias_total_cells = 0;
+        kq_bias_any         = false;
+        kq_bias_dirty       = false;
     }
 
     if (data) {
@@ -711,9 +718,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         auto & head  = v_heads[strm];
 
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
-        if (kq_bias_any) {
-            for (uint32_t i = 0; i < cells.size(); ++i) {
-                if (cells.is_empty(i)) {
+        if (kq_bias_any && strm < kq_bias_cell_count.size() && kq_bias_cell_count[strm] > 0) {
+            const auto & mask = kq_bias_cell_mask[strm];
+            for (uint32_t i = 0; i < cells.size() && kq_bias_cell_count[strm] > 0; ++i) {
+                if (mask[i] && cells.is_empty(i)) {
                     zero_cell_kq_bias(strm, i);
                 }
             }
@@ -860,6 +868,30 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     v_heads[s1] = v_heads[s0];
 
+    if (kq_bias_any) {
+        for (auto & layer : layers) {
+            if (!layer.kq_bias_active || layer.kq_bias_host.empty()) {
+                continue;
+            }
+            const uint32_t kv_size   = get_size();
+            const uint32_t n_head_kv = hparams.n_head_kv(layer.il);
+            const size_t strm_elems  = (size_t) n_head_kv * kv_size;
+            std::memcpy(
+                layer.kq_bias_host.data() + (size_t) s1 * strm_elems,
+                layer.kq_bias_host.data() + (size_t) s0 * strm_elems,
+                strm_elems * sizeof(float));
+            layer.kq_bias_dirty = true;
+            kq_bias_dirty       = true;
+        }
+        if (s0 < kq_bias_cell_mask.size() && s1 < kq_bias_cell_mask.size()) {
+            kq_bias_total_cells -= kq_bias_cell_count[s1];
+            kq_bias_cell_mask[s1]  = kq_bias_cell_mask[s0];
+            kq_bias_cell_count[s1] = kq_bias_cell_count[s0];
+            kq_bias_total_cells += kq_bias_cell_count[s1];
+        }
+        sync_kq_bias_to_device();
+    }
+
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
     //}
@@ -879,17 +911,25 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
         }
     }
 
-    auto & cells = v_cells[seq_to_stream[seq_id]];
-    auto & head  = v_heads[seq_to_stream[seq_id]];
+    const uint32_t strm = seq_to_stream[seq_id];
+    auto & cells = v_cells[strm];
+    auto & head  = v_heads[strm];
 
     uint32_t new_head = cells.size();
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (cells.seq_keep(i, seq_id)) {
+            if (kq_bias_any) {
+                zero_cell_kq_bias(strm, i);
+            }
             if (new_head == cells.size()) {
                 new_head = i;
             }
         }
+    }
+
+    if (kq_bias_any) {
+        sync_kq_bias_to_device();
     }
 
     // If we freed up a slot, set head to it so searching can start there.
@@ -949,6 +989,34 @@ bool llama_kv_cache::seq_has_mm(llama_seq_id seq_id) const {
     return v_cells[seq_to_stream[seq_id]].seq_has_mm(seq_id);
 }
 
+void llama_kv_cache::seq_mm_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) {
+    if (other) {
+        other->seq_mm_set(seq_id, ranges, n_ranges);
+        return;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return;
+    }
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.seq_has(i, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(i);
+        uint8_t is_mm = 0;
+        if (ranges != nullptr) {
+            for (size_t r = 0; r < n_ranges; ++r) {
+                const llama_pos p1 = ranges[r].p1 < 0 ? std::numeric_limits<llama_pos>::max() : ranges[r].p1;
+                if (p >= ranges[r].p0 && p < p1) {
+                    is_mm = 1;
+                    break;
+                }
+            }
+        }
+        cells.mm_set(i, is_mm);
+    }
+}
+
 void llama_kv_cache::vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) {
     if (other) {
         other->vcd_blind_map_set(blind_seq, src_seq);
@@ -984,8 +1052,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
 
-    auto & cells = v_cells[seq_to_stream[seq_id]];
-    auto & head  = v_heads[seq_to_stream[seq_id]];
+    const uint32_t strm = seq_to_stream[seq_id];
+    auto & cells = v_cells[strm];
+    auto & head  = v_heads[strm];
 
     if (shift == 0) {
         return;
@@ -1013,11 +1082,18 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 
         if (cells.seq_has(i, seq_id)) {
             if (cells.pos_add(i, shift)) {
+                if (kq_bias_any) {
+                    zero_cell_kq_bias(strm, i);
+                }
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
             }
         }
+    }
+
+    if (kq_bias_any) {
+        sync_kq_bias_to_device();
     }
 
     // If we freed up a slot, set head to it so searching can start there.
@@ -1094,6 +1170,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     auto ret = ctxs_bufs.memory_breakdown();
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
+        ret[buft] += size;
+    }
+
+    for (const auto & [buft, size] : kq_bias_bufs.memory_breakdown()) {
         ret[buft] += size;
     }
 
@@ -1187,8 +1267,8 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             states.push_back(std::move(state));
         }
 
-        // now emplace the ubatch
-        apply_ubatch(sinfo_new, ubatch);
+        // now emplace the ubatch speculatively (without mutating kq_bias)
+        apply_ubatch(sinfo_new, ubatch, /* speculative = */ true);
     }
 
     GGML_ASSERT(!states.empty() || !success);
@@ -1523,7 +1603,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     return res;
 }
 
-void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
+void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool speculative) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1561,7 +1641,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             }
 
             cells.pos_set(idx, ubatch.pos[i]);
-            if (kq_bias_any) {
+            if (!speculative && kq_bias_any) {
                 zero_cell_kq_bias(sinfo.strm[s], idx);
             }
 
@@ -1609,7 +1689,11 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
                     __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
 
-            seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+            if (speculative) {
+                cells.seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+            } else {
+                seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+            }
         }
     }
 
@@ -1620,7 +1704,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         head = sinfo.idxs[s].back() + 1;
     }
 
-    if (kq_bias_dirty) {
+    if (!speculative && kq_bias_dirty) {
         sync_kq_bias_to_device();
     }
 }
@@ -1682,6 +1766,34 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
     return res;
 }
 
+std::vector<uint32_t> llama_kv_cache::get_all_mapped_layer_ids() const {
+    std::vector<uint32_t> res;
+    res.reserve(map_layer_ids.size());
+
+    for (const auto & kv : map_layer_ids) {
+        res.push_back(kv.first);
+    }
+    std::sort(res.begin(), res.end());
+
+    return res;
+}
+
+std::vector<uint32_t> llama_kv_cache::get_mapped_layers_for_owner(int32_t il_owner) const {
+    std::vector<uint32_t> res;
+    const auto it_owner = map_layer_ids.find(il_owner);
+    if (it_owner == map_layer_ids.end()) {
+        return res;
+    }
+    const uint32_t target_idx = it_owner->second;
+    for (const auto & kv : map_layer_ids) {
+        if (kv.second == target_idx) {
+            res.push_back(kv.first);
+        }
+    }
+    std::sort(res.begin(), res.end());
+    return res;
+}
+
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
@@ -1713,6 +1825,14 @@ uint32_t & llama_kv_cache::get_head_mut(llama_seq_id seq_id) {
 }
 
 bool llama_kv_cache::has_kq_bias(int32_t il) const {
+    if (other) {
+        const auto it = map_layer_ids.find(il);
+        if (it == map_layer_ids.end()) {
+            return false;
+        }
+        const int32_t il_sh = layers[it->second].il_share;
+        return il_sh >= 0 ? other->has_kq_bias(il_sh) : false;
+    }
     if (!kq_bias_any) {
         return false;
     }
@@ -1724,7 +1844,7 @@ bool llama_kv_cache::has_kq_bias(int32_t il) const {
 }
 
 bool llama_kv_cache::has_any_kq_bias() const {
-    return kq_bias_any;
+    return other ? other->has_any_kq_bias() : kq_bias_any;
 }
 
 void llama_kv_cache::ensure_kq_bias() {
@@ -1736,6 +1856,10 @@ void llama_kv_cache::ensure_kq_bias() {
     }
 
     const uint64_t kv_size = get_size();
+    kq_bias_cell_mask.assign(n_stream, std::vector<uint8_t>(kv_size, 0));
+    kq_bias_cell_count.assign(n_stream, 0);
+    kq_bias_total_cells = 0;
+
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
 
     for (auto & layer : layers) {
@@ -1778,12 +1902,21 @@ void llama_kv_cache::set_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_i
     const uint64_t kv_size   = get_size();
     const uint32_t n_head_kv = hparams.n_head_kv(il);
 
-    layer.kq_bias_host[(size_t)(strm * n_head_kv + h_kv) * kv_size + cell_idx] = beta;
+    float & ref = layer.kq_bias_host[(size_t)(strm * n_head_kv + h_kv) * kv_size + cell_idx];
+    if (ref != beta) {
+        ref = beta;
+        layer.kq_bias_dirty = true;
+        kq_bias_dirty       = true;
+    }
     if (beta != 0.0f) {
         layer.kq_bias_active = true;
         kq_bias_any          = true;
+        if (strm < kq_bias_cell_mask.size() && !kq_bias_cell_mask[strm][cell_idx]) {
+            kq_bias_cell_mask[strm][cell_idx] = 1;
+            kq_bias_cell_count[strm]++;
+            kq_bias_total_cells++;
+        }
     }
-    kq_bias_dirty = true;
 }
 
 float llama_kv_cache::get_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_idx, uint32_t h_kv) const {
@@ -1799,8 +1932,15 @@ float llama_kv_cache::get_cell_kq_bias(int32_t il, uint32_t strm, uint32_t cell_
 }
 
 void llama_kv_cache::zero_cell_kq_bias(uint32_t strm, uint32_t cell_idx) {
-    if (!kq_bias_any) {
+    if (!kq_bias_any || strm >= kq_bias_cell_mask.size() || !kq_bias_cell_mask[strm][cell_idx]) {
         return;
+    }
+    kq_bias_cell_mask[strm][cell_idx] = 0;
+    if (kq_bias_cell_count[strm] > 0) {
+        kq_bias_cell_count[strm]--;
+    }
+    if (kq_bias_total_cells > 0) {
+        kq_bias_total_cells--;
     }
     const uint64_t kv_size = get_size();
     for (auto & layer : layers) {
@@ -1812,25 +1952,41 @@ void llama_kv_cache::zero_cell_kq_bias(uint32_t strm, uint32_t cell_idx) {
             float & ref = layer.kq_bias_host[(size_t)(strm * n_head_kv + h_kv) * kv_size + cell_idx];
             if (ref != 0.0f) {
                 ref = 0.0f;
-                kq_bias_dirty = true;
+                layer.kq_bias_dirty = true;
+                kq_bias_dirty       = true;
             }
         }
     }
 }
 
 void llama_kv_cache::sync_kq_bias_to_device() {
-    if (!kq_bias_dirty) {
+    if (!kq_bias_dirty && !(kq_bias_any && kq_bias_total_cells == 0)) {
         return;
     }
-    for (const auto & layer : layers) {
-        if (layer.kq_bias && layer.kq_bias->buffer && !layer.kq_bias_host.empty()) {
+    for (auto & layer : layers) {
+        if (layer.kq_bias_dirty && layer.kq_bias && layer.kq_bias->buffer && !layer.kq_bias_host.empty()) {
             ggml_backend_tensor_set(layer.kq_bias, layer.kq_bias_host.data(), 0, ggml_nbytes(layer.kq_bias));
+            layer.kq_bias_dirty = false;
         }
     }
     kq_bias_dirty = false;
+    if (kq_bias_total_cells == 0) {
+        for (auto & layer : layers) {
+            layer.kq_bias_active = false;
+        }
+        kq_bias_any = false;
+    }
 }
 
 ggml_tensor * llama_kv_cache::get_kq_bias(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (other) {
+        const auto it = map_layer_ids.find(il);
+        if (it == map_layer_ids.end()) {
+            return nullptr;
+        }
+        const int32_t il_sh = layers[it->second].il_share;
+        return il_sh >= 0 ? other->get_kq_bias(ctx, il_sh, n_kv, sinfo) : nullptr;
+    }
     if (!has_kq_bias(il)) {
         return nullptr;
     }
@@ -3159,6 +3315,25 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         // skip empty streams
         if (cell_count == 0) {
             continue;
+        }
+
+        if (kq_bias_any) {
+            const uint32_t kv_size = get_size();
+            for (const auto & layer : layers) {
+                if (!layer.kq_bias_active || layer.kq_bias_host.empty()) {
+                    continue;
+                }
+                const uint32_t n_head_kv = hparams.n_head_kv(layer.il);
+                for (const auto & rng : cr.data) {
+                    for (uint32_t c = rng.first; c < rng.second; ++c) {
+                        for (uint32_t h = 0; h < n_head_kv; ++h) {
+                            if (layer.kq_bias_host[((size_t) s * n_head_kv + h) * kv_size + c] != 0.0f) {
+                                throw std::runtime_error("cannot save KV cache sequence with compaction attention biases");
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         state_write_meta(io, cr, seq_id);

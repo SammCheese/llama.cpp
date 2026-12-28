@@ -56,7 +56,7 @@ struct fattn_kv_bias {
 
 template<bool oob_check>
 static __device__ __forceinline__ float fattn_load_kv_bias(
-        const float * __restrict__ kv_bias_h, const int32_t * __restrict__ indices,
+        const float * GGML_CUDA_RESTRICT kv_bias_h, const int32_t * GGML_CUDA_RESTRICT indices,
         int k_VKQ_0, int k_local, int k_VKQ_sup) {
     if (!kv_bias_h || (oob_check && k_local >= k_VKQ_sup)) {
         return 0.0f;

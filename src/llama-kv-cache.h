@@ -157,6 +157,7 @@ public:
     bool seq_mask_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) override;
 
     bool seq_has_mm(llama_seq_id seq_id) const override;
+    void seq_mm_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) override;
     void vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) override;
     void vcd_blind_map_clear() override;
     void set_vision_swa_pin(bool pin) override;
@@ -188,8 +189,11 @@ public:
 
     bool     is_compact_k_eq_v() const { return compact_k_eq_v; }
     uint32_t get_n_rot_k_eq_v()  const { return n_rot_k_eq_v; }
+    uint32_t get_n_swa()         const { return n_swa; }
 
     std::vector<uint32_t> get_layer_ids() const;
+    std::vector<uint32_t> get_all_mapped_layer_ids() const;
+    std::vector<uint32_t> get_mapped_layers_for_owner(int32_t il_owner) const;
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
     bool          get_v_trans() const { return v_trans; }
@@ -268,7 +272,7 @@ public:
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
-    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool speculative = false);
 
     //
     // input API
@@ -340,7 +344,9 @@ private:
 
         ggml_tensor * kq_bias = nullptr;
         std::vector<float> kq_bias_host;
-        bool kq_bias_active = false;
+        bool    kq_bias_active = false;
+        bool    kq_bias_dirty  = false;
+        int32_t il_share       = -1;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -376,6 +382,9 @@ private:
     llama_memory_bufs kq_bias_bufs;
     bool kq_bias_any   = false;
     bool kq_bias_dirty = false;
+    std::vector<std::vector<uint8_t>> kq_bias_cell_mask;
+    std::vector<uint32_t>             kq_bias_cell_count;
+    uint32_t                          kq_bias_total_cells = 0;
 
     void init_rotation(const char * name_tag);
 

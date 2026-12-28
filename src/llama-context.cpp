@@ -2719,16 +2719,31 @@ void llama_context::kv_compact_qref_enable(int32_t max_qref) {
     }
 
     const bool was_active = kv_qref_rec->max_qref > 0;
+    auto prev_cb = was_active ? kv_qref_rec->user_cb : cparams.cb_eval;
+    auto prev_ud = was_active ? kv_qref_rec->user_ud : cparams.cb_eval_user_data;
     if (!was_active) {
-        kv_qref_rec->user_cb = cparams.cb_eval;
-        kv_qref_rec->user_ud = cparams.cb_eval_user_data;
+        kv_qref_rec->user_cb = prev_cb;
+        kv_qref_rec->user_ud = prev_ud;
     }
-    kv_qref_rec->max_qref = max_qref;
+    kv_qref_rec->max_qref          = max_qref;
+    kv_qref_rec->default_scale     = model.hparams.f_attention_scale;
+    kv_qref_rec->default_alibi     = model.hparams.f_max_alibi_bias;
+    kv_qref_rec->default_softcap   = (model.hparams.attn_soft_cap || model.arch == LLM_ARCH_GROK) ? model.hparams.f_attn_logit_softcapping : 0.0f;
+    kv_qref_rec->default_out_scale = (model.arch == LLM_ARCH_GROK) ? model.hparams.f_attn_out_scale : 0.0f;
     kv_qref_rec->target_layers.clear();
     if (auto * kv = llama_kv_compact_find_cache(this)) {
-        for (uint32_t il : kv->get_layer_ids()) {
+        for (uint32_t il : kv->get_all_mapped_layer_ids()) {
             kv_qref_rec->target_layers.insert((int32_t) il);
         }
+    }
+    if (kv_qref_rec->target_layers.empty()) {
+        LLAMA_LOG_WARN("%s: no compactable full-attention KV layers found; disabling Q_ref recorder\n", __func__);
+        kv_qref_rec->max_qref = 0;
+        kv_qref_rec->clear();
+        if (was_active) {
+            set_eval_callback(prev_cb, prev_ud);
+        }
+        return;
     }
 
     set_eval_callback(llama_kv_qref_recorder::eval_cb, kv_qref_rec.get());
@@ -2746,6 +2761,24 @@ void llama_context::kv_compact_qref_clear_seq(llama_seq_id seq_id) {
     }
 }
 
+void llama_context::kv_compact_qref_truncate_seq(llama_seq_id seq_id, llama_pos p0) {
+    if (kv_qref_rec) {
+        kv_qref_rec->truncate_seq(seq_id, p0);
+    }
+}
+
+void llama_context::kv_compact_qref_copy_seq(llama_seq_id src_id, llama_seq_id dst_id) {
+    if (kv_qref_rec) {
+        kv_qref_rec->copy_seq(src_id, dst_id);
+    }
+}
+
+void llama_context::kv_compact_qref_set_paused(bool paused) {
+    if (kv_qref_rec) {
+        kv_qref_rec->paused = paused;
+    }
+}
+
 int32_t llama_context::kv_compact_seq_used(llama_seq_id seq_id) {
     return llama_kv_compact_seq_used_impl(this, seq_id);
 }
@@ -2755,19 +2788,36 @@ int32_t llama_context::kv_compact_seq(llama_seq_id seq_id, const llama_kv_compac
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
-    if (kv_qref_rec && kv_qref_rec->max_qref > 0 && ubatch.pos && ubatch.n_tokens > 0) {
-        kv_qref_rec->cur_pos.assign(ubatch.pos, ubatch.pos + ubatch.n_tokens);
-        kv_qref_rec->cur_seq.resize(ubatch.n_tokens);
-        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            kv_qref_rec->cur_seq[i] = (ubatch.seq_id && ubatch.seq_id[i]) ? ubatch.seq_id[i][0] : 0;
-        }
-        if (ubatch.n_tokens == 1) {
-            const uint64_t step = kv_qref_rec->seq_decode_steps[kv_qref_rec->cur_seq[0]]++;
-            kv_qref_rec->cur_capture = (step < 16) || ((step & 7ull) == 0);
+    if (kv_qref_rec && kv_qref_rec->max_qref > 0) {
+        if (in_vcd_call || kv_qref_rec->paused || !ubatch.pos || ubatch.n_tokens == 0) {
+            kv_qref_rec->cur_capture = false;
         } else {
-            kv_qref_rec->cur_capture = true;
+            kv_qref_rec->cur_pos.assign(ubatch.pos, ubatch.pos + ubatch.n_tokens);
+            kv_qref_rec->cur_seqs.resize(ubatch.n_tokens);
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                auto & svec = kv_qref_rec->cur_seqs[i];
+                svec.clear();
+                if (ubatch.seq_id && ubatch.seq_id[i] && ubatch.n_seq_id && ubatch.n_seq_id[i] > 0) {
+                    svec.assign(ubatch.seq_id[i], ubatch.seq_id[i] + ubatch.n_seq_id[i]);
+                } else {
+                    svec.push_back(0);
+                }
+            }
+            // Apply 8x strided capture on single-token-per-sequence decode batches (single or multi-slot)
+            if (ubatch.n_tokens == ubatch.n_seqs_unq) {
+                bool want = false;
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const llama_seq_id sid = kv_qref_rec->cur_seqs[i][0];
+                    const uint64_t step = kv_qref_rec->seq_decode_steps[sid]++;
+                    if (step < 16 || (step & 7ull) == 0) {
+                        want = true;
+                    }
+                }
+                kv_qref_rec->cur_capture = want;
+            } else {
+                kv_qref_rec->cur_capture = true;
+            }
         }
-        kv_qref_rec->pending_bias.clear();
     }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -6416,6 +6466,18 @@ void llama_kv_compact_qref_clear_seq(struct llama_context * ctx, llama_seq_id se
     ctx->kv_compact_qref_clear_seq(seq_id);
 }
 
+void llama_kv_compact_qref_truncate_seq(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0) {
+    ctx->kv_compact_qref_truncate_seq(seq_id, p0);
+}
+
+void llama_kv_compact_qref_copy_seq(struct llama_context * ctx, llama_seq_id src_id, llama_seq_id dst_id) {
+    ctx->kv_compact_qref_copy_seq(src_id, dst_id);
+}
+
+void llama_kv_compact_qref_set_paused(struct llama_context * ctx, bool paused) {
+    ctx->kv_compact_qref_set_paused(paused);
+}
+
 int32_t llama_kv_compact_seq_used(struct llama_context * ctx, llama_seq_id seq_id) {
     return ctx->kv_compact_seq_used(seq_id);
 }
@@ -6743,6 +6805,18 @@ const struct llama_pos_range * ranges,
     }
 
     return mem->seq_mask_set(seq_id, ranges, n_ranges);
+}
+
+void llama_memory_seq_mm_set(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+const struct llama_pos_range * ranges,
+                size_t n_ranges) {
+    if (!mem) {
+        return;
+    }
+
+    mem->seq_mm_set(seq_id, ranges, n_ranges);
 }
 
 llama_pos llama_memory_seq_pos_min(

@@ -562,6 +562,8 @@ struct server_slot {
     // Attention Matching KV-cache compaction tracking (physical cells freed vs logical prompt.n_tokens())
     int32_t kv_compact_freed   = 0;
     int32_t kv_compact_pos_end = 0;
+    // Set when an independent-KV draft model reaches n_ctx while target continues via KV compaction
+    bool    spec_dft_exhausted = false;
 
     int32_t n_kv_used() const {
         return std::max<int32_t>(0, prompt.n_tokens() - kv_compact_freed);
@@ -606,6 +608,33 @@ struct server_slot {
         return true;
     }
 
+    void restore_mm_flags() const {
+        if (!ctx_tgt || !prompt.tokens.has_mtmd || prompt.tokens.n_media() == 0) {
+            return;
+        }
+        std::vector<llama_pos_range> ranges;
+        size_t i = 0;
+        while (i < prompt.tokens.size()) {
+            if (prompt.tokens[i] != LLAMA_TOKEN_NULL) {
+                ++i;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < prompt.tokens.size() && prompt.tokens[j] == LLAMA_TOKEN_NULL) {
+                ++j;
+            }
+            const llama_pos p0 = prompt.tokens.pos_next((int64_t) i);
+            const llama_pos p1 = prompt.tokens.pos_next((int64_t) j);
+            if (p1 > p0) {
+                ranges.push_back({ p0, p1 });
+            }
+            i = j;
+        }
+        if (!ranges.empty()) {
+            llama_memory_seq_mm_set(llama_get_memory(ctx_tgt), id, ranges.data(), ranges.size());
+        }
+    }
+
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
@@ -613,6 +642,8 @@ struct server_slot {
         } else {
             kv_compact_freed   = 0;
             kv_compact_pos_end = 0;
+            spec_dft_exhausted = false;
+            restore_mm_flags();
             if (ctx_tgt) {
                 llama_kv_compact_qref_clear_seq(ctx_tgt, id);
             }
@@ -636,6 +667,7 @@ struct server_slot {
         shares_cells       = false;
         kv_compact_freed   = 0;
         kv_compact_pos_end = 0;
+        spec_dft_exhausted = false;
     }
 
     common_da_state da;
@@ -870,14 +902,15 @@ struct server_slot {
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
-        if (!can_speculate()) {
+        if (!can_speculate() || spec_dft_exhausted) {
             return 0;
         }
 
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - (ctx_dft ? prompt.n_tokens() : n_kv_used()) - 2;
+        const bool dft_shares_mem = ctx_dft != nullptr && llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        int n_draft_max = n_ctx - (ctx_dft && !dft_shares_mem ? prompt.n_tokens() : n_kv_used()) - 2;
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -1151,7 +1184,12 @@ struct server_slot {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
 
-        other.prompt = prompt.clone();
+        other.prompt             = prompt.clone();
+        other.kv_compact_freed   = kv_compact_freed;
+        other.kv_compact_pos_end = kv_compact_pos_end;
+        if (ctx_tgt) {
+            llama_kv_compact_qref_copy_seq(ctx_tgt, id, other.id);
+        }
     }
 
     // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
@@ -1161,6 +1199,12 @@ struct server_slot {
 
         other.prompt.tokens = prompt.tokens.clone();
         other.prompt.checkpoints = prompt.checkpoints;
+        other.kv_compact_freed   = 0;
+        other.kv_compact_pos_end = 0;
+        other.spec_dft_exhausted = false;
+        if (ctx_tgt) {
+            llama_kv_compact_qref_clear_seq(ctx_tgt, other.id);
+        }
 
         if (exact || n_tokens == prompt.n_tokens()) {
             // the receiving slot restores the checkpoint before trimming the KV
@@ -1184,8 +1228,13 @@ struct server_slot {
 
         other.stats = stats;
 
-        other.prompt = prompt.clone();
-        other.da     = da;
+        other.prompt             = prompt.clone();
+        other.da                 = da;
+        other.kv_compact_freed   = kv_compact_freed;
+        other.kv_compact_pos_end = kv_compact_pos_end;
+        if (ctx_tgt) {
+            llama_kv_compact_qref_copy_seq(ctx_tgt, id, other.id);
+        }
         other.init_sampler();
     }
 };
@@ -1257,6 +1306,9 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
 
     static mtmd_helper_post_decode_range_callback cb = [](int32_t offset, int32_t n, void * user_data) {
         const auto & data = *static_cast<cb_data_t *>(user_data);
+        if (data.slot.spec_dft_exhausted) {
+            return 0;
+        }
         common_batch batch(data.slot.ctx_tgt);
         const size_t width = llama_model_n_embd_inp(llama_get_model(data.slot.ctx_tgt));
         for (int32_t i = 0; i < n; ++i) {
@@ -2223,7 +2275,9 @@ private:
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
             info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
             info.is_alora = lora_all_alora(slot.lora);
-            info.is_text_only = slot.prompt.tokens.n_media() == 0;
+            // compacted slots whose logical length reached slot.n_ctx cannot resume from full token recompute
+            info.is_text_only = slot.prompt.tokens.n_media() == 0
+                && !(slot.kv_compact_freed > 0 && slot.prompt.n_tokens() >= slot.n_ctx);
             info.audio_wait = slot.audio_wait;
             info.preempt_epoch = slot.preempt_epoch;
             info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
@@ -2260,6 +2314,7 @@ private:
             const server_slot & other = slots[i];
             infos[i].can_donate = other.is_processing()
                 && other.task->type == task.type
+                && other.kv_compact_freed == 0
                 && can_share_task(*other.task)
                 && are_lora_equal(other.lora, task_loras);
 
@@ -3789,6 +3844,10 @@ private:
                         queue_tasks.defer(std::move(task));
                         break;
                     }
+                    if (slot->kv_compact_freed > 0) {
+                        send_error(task, "Cannot save slot after KV compaction (attention biases are not serialized)", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
 
                     const int64_t t_start = ggml_time_us();
 
@@ -3882,7 +3941,17 @@ private:
                         }
 
                         slot->prompt.clear();
-                        slot->prompt.tokens = std::move(restored);
+                        slot->prompt.tokens      = std::move(restored);
+                        slot->shares_cells       = false;
+                        slot->kv_compact_freed   = 0;
+                        slot->kv_compact_pos_end = 0;
+                        slot->spec_dft_exhausted = false;
+                        slot->da.reset();
+                        slot->restore_mm_flags();
+                        if (ctx_tgt) {
+                            llama_memory_seq_mask_set(llama_get_memory(ctx_tgt), slot->id, nullptr, 0);
+                            llama_kv_compact_qref_clear_seq(ctx_tgt, slot->id);
+                        }
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -4331,16 +4400,14 @@ private:
         });
     }
 
-    int32_t kv_compact_trigger_cells(const server_slot & slot) const {
+    int32_t kv_compact_trigger_cells(int32_t cap) const {
+        const int32_t hi = std::max<int32_t>(1, cap - 4);
+        const int32_t lo = std::min<int32_t>(hi, params_base.kv_compact_sink + params_base.kv_compact_recent + 32);
         if (params_base.kv_compact_trigger > 1.0f) {
-            return std::clamp<int32_t>((int32_t) params_base.kv_compact_trigger,
-                    params_base.kv_compact_sink + params_base.kv_compact_recent + 32,
-                    std::max<int32_t>(1, slot.n_ctx - 4));
+            return std::clamp<int32_t>((int32_t) params_base.kv_compact_trigger, lo, hi);
         }
         const float frac = std::clamp(params_base.kv_compact_trigger, 0.1f, 0.99f);
-        return std::clamp<int32_t>((int32_t) std::llround((double) slot.n_ctx * (double) frac),
-                params_base.kv_compact_sink + params_base.kv_compact_recent + 32,
-                std::max<int32_t>(1, slot.n_ctx - 4));
+        return std::clamp<int32_t>((int32_t) std::llround((double) cap * (double) frac), lo, hi);
     }
 
     bool try_kv_compact_slot(server_slot & slot, int32_t extra_tokens_needed) {
@@ -4354,10 +4421,6 @@ private:
         if (used <= 0) {
             return false;
         }
-        const int32_t trigger = kv_compact_trigger_cells(slot);
-        if (used + extra_tokens_needed < trigger && used + extra_tokens_needed < slot.n_ctx - 2) {
-            return false;
-        }
 
         llama_kv_compact_params cp = llama_kv_compact_default_params();
         cp.ratio          = params_base.kv_compact_ratio;
@@ -4368,41 +4431,92 @@ private:
         cp.mode           = params_base.kv_compact_mode;
         cp.recompact_beta = true;
 
+        const int32_t pool_cap = params_base.kv_unified ? (int32_t) llama_n_ctx(ctx_tgt) : slot.n_ctx;
+        int32_t other_active          = 0;
+        int32_t idle_used             = 0;
+        int32_t max_other_compactable = 0;
+        if (params_base.kv_unified && slots.size() > 1) {
+            for (const auto & s : slots) {
+                if (s.id == slot.id) {
+                    continue;
+                }
+                const int32_t su = llama_kv_compact_seq_used(ctx_tgt, s.id);
+                if (su <= 0) {
+                    continue;
+                }
+                if (!s.is_processing()) {
+                    idle_used += su;
+                    continue;
+                }
+                other_active += su;
+                const bool s_compactable = !s.shares_cells
+                    && !(s.task && (s.task->is_parent() || s.task->is_child()))
+                    && (su - params_base.kv_compact_sink - cp.n_recent > cp.min_keep);
+                if (s_compactable) {
+                    max_other_compactable = std::max(max_other_compactable, su);
+                }
+            }
+        }
+
+        // Evict idle slots before lossy-compacting an active slot when unified pool space is exhausted
+        if (params_base.kv_unified && idle_used > 0 && used + other_active + idle_used + extra_tokens_needed >= pool_cap - 2) {
+            if (params_base.cache_idle_slots && prompt_cache) {
+                cache_idle_slots(slot.id);
+            } else {
+                try_clear_idle_slots();
+            }
+        }
+
+        const int32_t slot_cap     = std::min<int32_t>(slot.n_ctx, std::max<int32_t>(0, pool_cap - other_active));
+        const int32_t self_trigger = kv_compact_trigger_cells(slot.n_ctx);
+        const int32_t eff_trigger  = kv_compact_trigger_cells(slot_cap);
+        const bool    self_due     = used + extra_tokens_needed >= self_trigger || used + extra_tokens_needed >= slot.n_ctx - 2;
+        const bool    pool_due     = params_base.kv_unified && other_active > 0 &&
+                                     (used + extra_tokens_needed >= eff_trigger || used + extra_tokens_needed >= slot_cap - 2);
+        if (!self_due && !pool_due) {
+            return false;
+        }
+        // Under unified pool pressure, let the largest active compactable slot compact first
+        if (!self_due && max_other_compactable > used && used + extra_tokens_needed < slot_cap - 2) {
+            return false;
+        }
+
         // Protect the full system prompt [0, n_system) up to 1/3 of available context so persona/tool rules stay intact.
         if (slot.prompt.n_system > cp.n_sink && slot.prompt.n_tokens() >= slot.prompt.n_system) {
-            const int32_t avail    = std::max<int32_t>(0, slot.n_ctx - cp.n_recent - extra_tokens_needed);
+            const int32_t avail    = std::max<int32_t>(0, slot_cap - cp.n_recent - extra_tokens_needed);
             const int32_t max_sys  = std::max<int32_t>(cp.n_sink, avail / 3);
             cp.n_sink = std::min<int32_t>(slot.prompt.n_system, max_sys);
         }
 
         // Protect the active user message and assistant turn header from mid-turn compaction,
-        // capped to half the remaining compactable budget so very long user prompts cannot starve compaction.
+        // capped in token/cell units (not M-RoPE pos delta) so multimodal turns cannot starve compaction.
         int32_t prot_est = 0;
         if (slot.task && slot.prompt.last_user_pos >= 0 && slot.prompt.n_tokens() > slot.prompt.last_user_pos) {
-            const int32_t end_idx = std::min<int32_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
-            if (end_idx > slot.prompt.last_user_pos) {
-                llama_pos p0 = slot.prompt.tokens.pos_next(slot.prompt.last_user_pos);
+            const int32_t end_idx  = std::min<int32_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
+            const int32_t max_prot = std::max<int32_t>(0, (slot_cap - cp.n_sink - cp.n_recent - extra_tokens_needed) / 2);
+            if (end_idx > slot.prompt.last_user_pos && max_prot > 0) {
+                int32_t start_idx = slot.prompt.last_user_pos;
+                if (end_idx - start_idx > max_prot) {
+                    start_idx = end_idx - max_prot;
+                }
+                const llama_pos p0 = slot.prompt.tokens.pos_next(start_idx);
                 const llama_pos p1 = slot.prompt.tokens.pos_next(end_idx);
-                const int32_t max_prot = std::max<int32_t>(0, (slot.n_ctx - cp.n_sink - cp.n_recent - extra_tokens_needed) / 2);
-                if (p1 > p0 && max_prot > 0) {
-                    if (p1 - p0 > max_prot) {
-                        p0 = p1 - max_prot;
-                    }
+                if (p1 > p0) {
                     cp.protect_p0 = p0;
                     cp.protect_p1 = p1;
-                    prot_est = (int32_t) (p1 - p0);
+                    prot_est      = end_idx - start_idx;
                 }
             }
         }
 
-        // If extra_tokens_needed would still overflow n_ctx after ratio compaction, tighten target_tokens to fit
+        // If extra_tokens_needed would still overflow slot_cap after ratio compaction, tighten target_tokens to fit
         const int32_t T = used - params_base.kv_compact_sink - cp.n_recent;
         if (T <= cp.min_keep) {
             return false;
         }
-        const bool near_full = used + extra_tokens_needed >= slot.n_ctx - 2;
+        const bool near_full = used + extra_tokens_needed >= slot_cap - 2;
         if (near_full) {
-            const int32_t max_mid_to_fit = slot.n_ctx - 4 - cp.n_sink - cp.n_recent - prot_est - extra_tokens_needed;
+            const int32_t max_mid_to_fit = slot_cap - 4 - cp.n_sink - cp.n_recent - prot_est - extra_tokens_needed;
             if (max_mid_to_fit >= cp.min_keep) {
                 cp.target_tokens = cp.target_tokens > 0 ? std::min(cp.target_tokens, max_mid_to_fit) : max_mid_to_fit;
             }
@@ -4415,7 +4529,7 @@ private:
             cp.protect_p1    = -1;
             cp.n_sink        = params_base.kv_compact_sink;
             cp.target_tokens = params_base.kv_compact_target;
-            const int32_t max_mid_to_fit = slot.n_ctx - 4 - cp.n_sink - cp.n_recent - extra_tokens_needed;
+            const int32_t max_mid_to_fit = slot_cap - 4 - cp.n_sink - cp.n_recent - extra_tokens_needed;
             if (max_mid_to_fit >= cp.min_keep) {
                 cp.target_tokens = cp.target_tokens > 0 ? std::min(cp.target_tokens, max_mid_to_fit) : max_mid_to_fit;
             }
@@ -4468,7 +4582,7 @@ private:
                 try_kv_compact_slot(slot, 1);
             }
             if (slot.state == SLOT_STATE_GENERATING && slot.n_kv_used() + 1 >= slot.n_ctx) {
-                if (!params_base.ctx_shift) {
+                if (!params_base.ctx_shift || slot.kv_compact_freed > 0) {
                     if (params_base.kv_compact) {
                         slot.truncated      = true;
                         slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
@@ -4720,8 +4834,23 @@ private:
                         return;
                     }
 
+                    if (params_base.kv_compact && slot.n_kv_used() + 1 >= slot.n_ctx) {
+                        try_kv_compact_slot(slot, 1);
+                        if (slot.n_kv_used() + 1 >= slot.n_ctx) {
+                            send_error(slot,
+                                       string_format("preempted slot exceeds context capacity (%d / %d) even after compaction",
+                                                     slot.n_kv_used(), slot.n_ctx),
+                                       ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                            slot.release();
+                            return;
+                        }
+                    }
+
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
                     while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                        if (params_base.kv_compact && slot.n_kv_used() + 1 >= slot.n_ctx) {
+                            break;
+                        }
                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
                         add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
                         slot.prompt.tokens.push_back(cur_tok);
@@ -5081,9 +5210,12 @@ private:
                         slot.shares_cells       = false;
                         slot.kv_compact_freed   = 0;
                         slot.kv_compact_pos_end = 0;
+                        slot.spec_dft_exhausted = false;
                         if (params_base.kv_compact) {
                             llama_kv_compact_qref_clear_seq(ctx_tgt, slot.id);
                         }
+                    } else if (params_base.kv_compact) {
+                        llama_kv_compact_qref_truncate_seq(ctx_tgt, slot.id, p0);
                     }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
@@ -5097,6 +5229,10 @@ private:
                             if (is_shared_done) {
                                 SLT_TRC(slot, " - copying shared prompt (%d tokens) to child %d\n", slot.prompt.n_tokens(), other.id);
                                 slot.copy_prompt_to(other);
+                                if (params_base.kv_unified) {
+                                    slot.shares_cells  = true;
+                                    other.shares_cells = true;
+                                }
                                 other.state = SLOT_STATE_STARTED;
                             } else {
                                 wait_shared = true;
@@ -5118,7 +5254,8 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && slot.kv_compact_freed == 0;
+                    // PARTIAL_ONLY checkpoints snapshot only recurrent/SWA state, so they remain valid after compaction
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -5607,16 +5744,63 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            const bool dft_indep = ctx_dft != nullptr && llama_get_ctx_other(ctx_dft) != ctx_tgt;
+            bool any_exhausted = false;
+            bool all_exhausted = true;
+            if (dft_indep && params_base.kv_compact) {
+                for (auto & slot : slots) {
+                    if (slot.kv_compact_freed > 0 && !slot.spec_dft_exhausted && slot.prompt.n_tokens() >= slot.n_ctx - 2) {
+                        slot.spec_dft_exhausted = true;
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                        SLT_WRN(slot, "independent draft KV reached n_ctx (%d) after target compaction; pausing draft for this slot\n", slot.n_ctx);
+                    }
+                }
+                for (const auto & tok : batch.view.tokens) {
+                    const llama_seq_id sid = tok.seq_id;
+                    const bool ex = (sid >= 0 && (size_t) sid < slots.size() && slots[sid].spec_dft_exhausted);
+                    any_exhausted |= ex;
+                    all_exhausted &= ex;
+                }
+            } else {
+                all_exhausted = false;
+            }
 
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
+            if (!all_exhausted) {
+                bool ok = true;
+                queue_tasks.yield_to_queue([&]() {
+                    if (!any_exhausted) {
+                        ok = common_speculative_process(spec.get(), batch.view);
+                    } else {
+                        common_batch filtered(ctx_tgt);
+                        for (const auto & tok : batch.view.tokens) {
+                            const llama_seq_id sid = tok.seq_id;
+                            if (sid >= 0 && (size_t) sid < slots.size() && slots[sid].spec_dft_exhausted) {
+                                continue;
+                            }
+                            const int32_t idx = tok.embd.data != nullptr
+                                ? filtered.add_embd(tok.embd, tok.pos.data(), sid, tok.output)
+                                : filtered.add(tok.id, tok.pos[0], sid, tok.output);
+                            for (llama_seq_id extra_sid : tok.seq_ids_extra) {
+                                if (extra_sid >= 0 && (size_t) extra_sid < slots.size() && !slots[extra_sid].spec_dft_exhausted) {
+                                    filtered.add_seq(idx, extra_sid);
+                                }
+                            }
+                            if (tok.state.data != nullptr) {
+                                filtered.set_embd_state(idx, tok.state);
+                            }
+                        }
+                        if (filtered.size() > 0) {
+                            ok = common_speculative_process(spec.get(), filtered);
+                        }
+                    }
+                });
 
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+                if (!ok) {
+                    SRV_ERR("%s", "failed to process speculative batch\n");
+
+                    // TODO: handle error
+                    throw std::runtime_error("failed to process speculative batch");
+                }
             }
         }
 
@@ -5640,6 +5824,10 @@ private:
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
                     slot.copy_state_to(*child);
+                    if (params_base.kv_unified) {
+                        slot.shares_cells   = true;
+                        child->shares_cells = true;
+                    }
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
             }
@@ -5711,10 +5899,14 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (params_base.declarative_attn) {
-                    slot.da.init_from_prompt(vocab, slot.prompt.tokens.get_text_tokens(), params_base.da_chunk_size);
-                    if (slot.da.is_active()) {
-                        SLT_INF(slot, "declarative-attn enabled: %zu chunks (prefix=[0,%d), gen=[%d,inf))\n",
-                                slot.da.chunks.size(), slot.da.pos_prefix_end, slot.da.pos_gen_start);
+                    if (slot.prompt.tokens.n_media() > 0) {
+                        SLT_WRN(slot, "%s", "declarative-attn skipped on multimodal prompt (2D media positions)\n");
+                    } else {
+                        slot.da.init_from_prompt(vocab, slot.prompt.tokens.get_text_tokens(), params_base.da_chunk_size);
+                        if (slot.da.is_active()) {
+                            SLT_INF(slot, "declarative-attn enabled: %zu chunks (prefix=[0,%d), gen=[%d,inf))\n",
+                                    slot.da.chunks.size(), slot.da.pos_prefix_end, slot.da.pos_gen_start);
+                        }
                     }
                 }
 
@@ -5804,7 +5996,11 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            const llama_pos spec_p0 = slot.prompt.tokens.pos_next();
+            slot.mem.seq_rm(slot.id, spec_p0, -1);
+            if (params_base.kv_compact) {
+                llama_kv_compact_qref_truncate_seq(ctx_tgt, slot.id, spec_p0);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -5902,7 +6098,10 @@ private:
                                 logits_m, n_vocab_tgt, params_base.mtp_beam_width, params_base.mtp_beam_min_p, cands);
 
                         const llama_pos pos_fork = pos_base + m;
-                        const bool room_for_beam = pos_fork + 1 + params_base.mtp_beam_depth < slot.n_ctx;
+                        const bool room_for_beam = mtp_is_mem_shared
+                            ? (slot.n_kv_used() + 1 + params_base.mtp_beam_depth < slot.n_ctx)
+                            : (!slot.spec_dft_exhausted && pos_fork + 1 + params_base.mtp_beam_depth < slot.n_ctx &&
+                               slot.n_kv_used() + 1 + params_base.mtp_beam_depth < slot.n_ctx);
 
                         if (ent >= params_base.mtp_beam_entropy && cands.size() >= 2 && room_for_beam) {
                             std::vector<float> h_fork;
@@ -5957,6 +6156,9 @@ private:
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                        if (params_base.kv_compact) {
+                            llama_kv_compact_qref_truncate_seq(ctx_tgt, slot.id, ckpt.pos_max + 1);
+                        }
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
@@ -5983,6 +6185,9 @@ private:
             slot.n_mtp_beam_triggers++;
 
             slot.mem.seq_rm(slot.id, pb.pos_fork + 1, -1);
+            if (params_base.kv_compact) {
+                llama_kv_compact_qref_truncate_seq(ctx_tgt, slot.id, pb.pos_fork + 1);
+            }
             if (!mtp_is_mem_shared) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, pb.pos_fork + 1, -1);
             }
@@ -6044,6 +6249,9 @@ private:
 
             int32_t best_w = 0;
             float best_score = -1e30f;
+            if (params_base.kv_compact) {
+                llama_kv_compact_qref_set_paused(slot.ctx_tgt, true);
+            }
             for (int32_t w = 0; w < w_act; ++w) {
                 double total_lp = pb.cands[w].log_p;
                 int32_t n_toks_scored = 1;
@@ -6070,6 +6278,9 @@ private:
                     best_score = score;
                     best_w     = w;
                 }
+            }
+            if (params_base.kv_compact) {
+                llama_kv_compact_qref_set_paused(slot.ctx_tgt, false);
             }
 
             if (best_w != 0) {

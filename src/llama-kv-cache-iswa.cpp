@@ -155,6 +155,11 @@ bool llama_kv_cache_iswa::seq_has_mm(llama_seq_id seq_id) const {
     return kv_base->seq_has_mm(seq_id) || kv_swa->seq_has_mm(seq_id);
 }
 
+void llama_kv_cache_iswa::seq_mm_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) {
+    kv_base->seq_mm_set(seq_id, ranges, n_ranges);
+    kv_swa ->seq_mm_set(seq_id, ranges, n_ranges);
+}
+
 void llama_kv_cache_iswa::vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) {
     kv_base->vcd_blind_map_set(blind_seq, src_seq);
     kv_swa ->vcd_blind_map_set(blind_seq, src_seq);

@@ -2993,7 +2993,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             return {false, "FLASH_ATTN_EXT gemma3n pattern is not supported"};
         }
 
-        if (ggml_flash_attn_ext_has_bias(op)) {
+        if (ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_has_kv_bias(op)) {
             return {false, "FLASH_ATTN_EXT with bias is not supported"};
         }
 

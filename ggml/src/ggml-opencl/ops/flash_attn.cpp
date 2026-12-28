@@ -4091,7 +4091,7 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     if (k->type == GGML_TYPE_F16 && q->ne[0] == 256 && q->ne[1] < 64) {
         return false;
     }
-    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_has_kv_bias(op)) {
         return false;
     }
     // no mask (encoders): the kernel reads a zero row instead

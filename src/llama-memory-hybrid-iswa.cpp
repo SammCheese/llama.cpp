@@ -188,6 +188,10 @@ bool llama_memory_hybrid_iswa::seq_has_mm(llama_seq_id seq_id) const {
     return mem_attn->seq_has_mm(seq_id);
 }
 
+void llama_memory_hybrid_iswa::seq_mm_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) {
+    mem_attn->seq_mm_set(seq_id, ranges, n_ranges);
+}
+
 void llama_memory_hybrid_iswa::vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) {
     mem_attn->vcd_blind_map_set(blind_seq, src_seq);
 }

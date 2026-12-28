@@ -171,6 +171,9 @@ struct llama_context {
     void kv_compact_qref_enable(int32_t max_qref);
     void kv_compact_qref_clear();
     void kv_compact_qref_clear_seq(llama_seq_id seq_id);
+    void kv_compact_qref_truncate_seq(llama_seq_id seq_id, llama_pos p0);
+    void kv_compact_qref_copy_seq(llama_seq_id src_id, llama_seq_id dst_id);
+    void kv_compact_qref_set_paused(bool paused);
     int32_t kv_compact_seq_used(llama_seq_id seq_id);
     int32_t kv_compact_seq(llama_seq_id seq_id, const llama_kv_compact_params & params);
 

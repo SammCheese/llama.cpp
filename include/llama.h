@@ -884,10 +884,10 @@ extern "C" {
         int32_t n_sink;          // initial tokens kept untouched (default: 4)
         int32_t n_recent;        // most recent tokens kept untouched (default: 64)
         int32_t min_keep;        // minimum compacted middle slots to retain (default: 16)
-        int32_t max_chunk;       // max middle tokens per solver chunk (default: 2048)
+        int32_t max_chunk;       // max middle tokens per solver chunk (default: 512)
         int32_t n_qref;          // max reference queries used per layer (default: 256)
-        float   ridge_beta;      // NNLS regularization toward uniform mass weight (default: 1e-4)
-        float   ridge_v;         // ridge regularization toward V_sel in value solve (default: 1e-3)
+        float   ridge_beta;      // NNLS regularization toward uniform mass weight (default: 1e-2)
+        float   ridge_v;         // ridge regularization toward V_sel in value solve (default: 1e-2)
         int32_t   mode;            // 0 = full attention matching, 1 = eviction only, 2 = K_sel + NNLS beta only
         bool      recompact_beta;  // include existing cell beta when re-compacting (default: true)
         llama_pos protect_p0;      // optional protected position range start (inclusive, < 0 = disabled)
@@ -899,9 +899,12 @@ extern "C" {
     // Enable (max_qref > 0) or disable (max_qref <= 0) recording post-RoPE attention queries for compaction
     LLAMA_API void llama_kv_compact_qref_enable(struct llama_context * ctx, int32_t max_qref);
 
-    // Clear recorded reference queries (all sequences, or a single sequence)
+    // Clear or truncate recorded reference queries (all sequences, a single sequence, or positions >= p0)
     LLAMA_API void llama_kv_compact_qref_clear(struct llama_context * ctx);
     LLAMA_API void llama_kv_compact_qref_clear_seq(struct llama_context * ctx, llama_seq_id seq_id);
+    LLAMA_API void llama_kv_compact_qref_truncate_seq(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0);
+    LLAMA_API void llama_kv_compact_qref_copy_seq(struct llama_context * ctx, llama_seq_id src_id, llama_seq_id dst_id);
+    LLAMA_API void llama_kv_compact_qref_set_paused(struct llama_context * ctx, bool paused);
 
     // Return number of physical cells currently used by seq_id in the full-attention KV cache, or -1 if unsupported
     LLAMA_API int32_t llama_kv_compact_seq_used(struct llama_context * ctx, llama_seq_id seq_id);
@@ -957,6 +960,13 @@ extern "C" {
     // Restrict attention on global KV layers for seq_id to cells inside at least one [p0, p1) range
     // without evicting or modifying cached KV data. Pass ranges == NULL or n_ranges == 0 to clear.
     LLAMA_API bool llama_memory_seq_mask_set(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+    const struct llama_pos_range * ranges,
+                    size_t n_ranges);
+
+    // Mark multimodal KV cells for seq_id whose positions fall inside any [p0, p1) range (used after state restore)
+    LLAMA_API void llama_memory_seq_mm_set(
             llama_memory_t mem,
               llama_seq_id seq_id,
     const struct llama_pos_range * ranges,

@@ -302,7 +302,7 @@ static __global__ void flash_attn_ext_vec(
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const int k_row = use_kv_rows ? max(rows[k_VKQ_0 + i_KQ], 0) : (k_VKQ_0 + i_KQ);
             const char * K_row = use_kv_rows ? K + int64_t(k_row)*s11 : K + i_KQ*s11;
-            const float kb = kv_bias_h ? kv_bias_h[k_row] : 0.0f;
+            const float kb = (!bias_indexed && kv_bias_h) ? kv_bias_h[k_row] : 0.0f;
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {

@@ -209,7 +209,9 @@ int32_t llama_memory_hybrid_idx::kpool_get_slot(int64_t rep_gcell) const {
 }
 
 int32_t llama_memory_hybrid_idx::kpool_peek_free_slot(size_t offset) const {
-    GGML_ASSERT(offset < kpool_free_slots.size());
+    if (offset >= kpool_free_slots.size()) {
+        return (int32_t) (kpool_cap - 1);
+    }
     return kpool_free_slots[kpool_free_slots.size() - 1 - offset];
 }
 

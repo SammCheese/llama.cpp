@@ -173,6 +173,12 @@ struct llama_memory_i {
         return false;
     }
 
+    virtual void seq_mm_set(llama_seq_id seq_id, const llama_pos_range * ranges, size_t n_ranges) {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(ranges);
+        GGML_UNUSED(n_ranges);
+    }
+
     virtual void vcd_blind_map_set(llama_seq_id blind_seq, llama_seq_id src_seq) {
         GGML_UNUSED(blind_seq);
         GGML_UNUSED(src_seq);

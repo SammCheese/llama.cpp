@@ -3627,7 +3627,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
 
-    if (use_flash_attn && !v_trans) {
+    if (use_flash_attn && !v_trans && kv_bias == nullptr) {
         build_attn_gather_file_kv(k, v, kv_rows);
     }
 
@@ -3704,16 +3704,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         const ggml_type act_type = ggml_get_compute_type(ctx0);
         ggml_set_compute_type(ctx0, GGML_TYPE_F32);
 
-        if (kv_bias) {
-            ggml_tensor * kb = kv_bias;
-            if (kb->ne[2] != q->ne[2] && kb->ne[2] > 1) {
-                const int64_t gqa = q->ne[2] / kb->ne[2];
-                kb = ggml_repeat_4d(ctx0, kb, kb->ne[0], gqa, kb->ne[2], kb->ne[3]);
-                kb = ggml_reshape_4d(ctx0, kb, kb->ne[0], 1, q->ne[2], kb->ne[3]);
-            }
-            ggml_tensor * mask_rep = ggml_repeat_4d(ctx0, kq_mask, kq_mask->ne[0], kq_mask->ne[1], q->ne[2], kq_mask->ne[3]);
-            kq_mask = ggml_add(ctx0, mask_rep, kb);
-        }
         // add the bias to the mask
         if (bias) {
             ggml_tensor * bias_dense = bias;
@@ -3741,6 +3731,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         ggml_tensor * kq = ggml_mul_mat_ext(ctx0, k, q, k_scale, nullptr);
         cb(kq, "kq", il);
+        ggml_format_name(kq, "kq_attn-%d", il);
 
         ggml_prec_set_acc(kq, GGML_PREC_BF16);
 
@@ -3766,9 +3757,22 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cb(kq, "kq_scaled_2", il);
         }
 
+        if (kv_bias) {
+            ggml_tensor * kb = kv_bias;
+            if (kb->ne[2] != q->ne[2] && kb->ne[2] > 1) {
+                const int64_t gqa = q->ne[2] / kb->ne[2];
+                kb = ggml_repeat_4d(ctx0, kb, kb->ne[0], gqa, kb->ne[2], kb->ne[3]);
+                kb = ggml_reshape_4d(ctx0, kb, kb->ne[0], 1, q->ne[2], kb->ne[3]);
+            }
+            if (kq_scale != 1.0f && kq_scale != 0.0f) {
+                kb = ggml_scale(ctx0, kb, 1.0f / kq_scale);
+            }
+            kq = ggml_add(ctx0, kq, kb);
+        }
         kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, hparams.f_max_alibi_bias);
         ggml_soft_max_add_sinks(kq, sinks);
         cb(kq, "kq_soft_max", il);
+        ggml_format_name(kq, "kq_smax-%d", il);
 
         if (!v_trans) {
             // note: avoid this branch
@@ -4234,7 +4238,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
 
     const bool gather_host_kv =
-        cparams.flash_attn && !cparams.kv_compact && !cparams.kv_offload_dir.empty() &&
+        cparams.flash_attn && !cparams.kv_compact && !mctx_cur->has_any_kq_bias() && !cparams.kv_offload_dir.empty() &&
         ggml_backend_sched_get_n_backends(sched) > 1 &&
         k->ne[3] == 1 && llama_kv_cache::tensor_in_file(k) &&
         top_k->ne[0]*q_cur->ne[2] < k->ne[2];

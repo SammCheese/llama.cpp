@@ -382,6 +382,19 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        if (cparams.ctx_other != nullptr) {
+            // shared-KV assistant only runs small draft decode steps, never prompt catch-up
+            const uint32_t cap = std::max<uint32_t>(32u, cparams.n_seq_max * 4u);
+            if (cparams.n_ubatch > cap) {
+                cparams.n_ubatch = cap;
+            }
+        } else if (ctx_parent != nullptr && ctx_parent->cparams.moe_cache_borrow && cparams.n_ubatch > 256u) {
+            // keep unshared MTP compute buffer small when parent uses moe-cache-borrow
+            cparams.n_ubatch = 256u;
+        }
+    }
+
     const bool is_aux_ctx =
         params.ctx_other != nullptr ||
         params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
@@ -1341,6 +1354,10 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
 
 // what sched_shared_parent needs of each of the two contexts
 bool llama_context::sched_shareable() const {
+    if (cparams.moe_cache_borrow || cparams.dense_borrow) {
+        return false;
+    }
+
     // also without allocations, where the MoE cache only tells what it would keep in the compute buffers
     if (moe_cache && moe_cache->borrow_size(nullptr) > 0) {
         return false;
@@ -1366,8 +1383,12 @@ llama_context * llama_context::sched_shared_parent() const {
     }
 
     // a draft graph can overwrite the experts that the parent keeps between decode steps
-    if (parent->moe_cache && parent->moe_cache->borrow_active()) {
-        LLAMA_LOG_INFO("%s: the MoE cache uses the parent compute buffers, not sharing them\n", __func__);
+    if (parent->moe_cache && (parent->moe_cache->borrow_active() || parent->cparams.moe_cache_borrow)) {
+        LLAMA_LOG_INFO("%s: the MoE cache uses or replaces the parent compute buffers, not sharing them\n", __func__);
+        return nullptr;
+    }
+    if (parent->cparams.dense_borrow) {
+        LLAMA_LOG_INFO("%s: dense_borrow replaces the parent compute buffers, not sharing them\n", __func__);
         return nullptr;
     }
 
@@ -2860,6 +2881,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             // free the large prefill compute buffer before restoring the MoE cache VRAM bank
             sched.reset();
+            for (ggml_backend_t b : backend_ptrs) {
+                ggml_backend_trim_pool(b);
+            }
             moe_cache->borrow_restore();
             sched_new({
                 /*.max_nodes  =*/ graph_max_nodes(),
@@ -2895,6 +2919,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 r->reset();
             }
             sched.reset();
+            for (ggml_backend_t b : backend_ptrs) {
+                ggml_backend_trim_pool(b);
+            }
             dense_cache->borrow_restore();
             sched_new({
                 /*.max_nodes  =*/ graph_max_nodes(),

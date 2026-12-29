@@ -601,6 +601,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
     }
 
+    void trim() override {
+        clear_pool();
+        invalidate_cuda_graphs();
+    }
+
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
 #ifdef USE_CUDA_GRAPH
@@ -855,6 +860,20 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
         // all deallocations must be in reverse order of the allocations
         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
+    }
+
+    void trim() override {
+        if (pool_addr != 0 && pool_used == 0 && pool_size > 0) {
+#if defined(GGML_USE_HIP)
+            for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
+                CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
+            }
+            mappings.clear();
+#else
+            CU_CHECK(cuMemUnmap(pool_addr, pool_size));
+#endif
+            pool_size = 0;
+        }
     }
 };
 #endif // defined(GGML_USE_VMM)
@@ -2954,6 +2973,34 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     GGML_UNUSED(backend);
 }
 
+static void ggml_backend_cuda_trim_pool(ggml_backend_t backend) {
+    ggml_backend_cuda_synchronize(backend);
+
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+
+    if (cuda_ctx->q8_1_cache.buf.get() != nullptr) {
+        cuda_ctx->q8_1_cache.buf.free();
+        cuda_ctx->q8_1_cache.alloc_gen++;
+    }
+    cuda_ctx->q8_1_cache.invalidate();
+
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+#endif
+
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            if (cuda_ctx->pools[d][s]) {
+                cuda_ctx->pools[d][s]->trim();
+            }
+        }
+        if (cuda_ctx->q8_1_pools[d]) {
+            cuda_ctx->q8_1_pools[d]->trim();
+        }
+    }
+}
+
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_debug_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
@@ -3834,6 +3881,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .prefetch_record_ready   = */ ggml_backend_cuda_prefetch_record_ready,
     /* .supports_repack_layout  = */ ggml_backend_cuda_supports_repack_layout,
     /* .set_repacked_tensor_async = */ ggml_backend_cuda_set_repacked_tensor_async,
+    /* .trim_pool               = */ ggml_backend_cuda_trim_pool,
 };
 
 static ggml_guid_t ggml_backend_cuda_guid() {

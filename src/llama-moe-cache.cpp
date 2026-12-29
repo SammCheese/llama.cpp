@@ -3132,7 +3132,7 @@ struct llama_moe_cache::impl {
     }
 
     int64_t max_cached_tokens() const {
-        int64_t res = max_batch;
+        int64_t res = 0;
         bool has_any = false;
         for (const group & g : groups) {
             if (g.n_slots == 0) {
@@ -3143,7 +3143,7 @@ struct llama_moe_cache::impl {
             const int64_t cap = std::min<int64_t>(max_batch, std::max<int64_t>(8, (slots_per_layer * 2) / std::max<int64_t>(1, n_expert_used)));
             const int64_t n_exp = g.ref[0]->ne[2];
             const int64_t fit = g.n_slots >= n_exp ? max_batch : (g.n_slots / std::max<int64_t>(1, n_expert_used));
-            res = std::min(res, std::min(cap, fit));
+            res = std::max(res, std::min(cap, fit));
         }
         return has_any ? std::max<int64_t>(1, res) : 0;
     }

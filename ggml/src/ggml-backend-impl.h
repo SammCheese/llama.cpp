@@ -195,6 +195,9 @@ extern "C" {
         // (optional) upload and un-repack a host-accessible repacked weight tensor on compute or prefetch stream
         bool (*supports_repack_layout)   (ggml_backend_t backend, int layout);
         void (*set_repacked_tensor_async)(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t size, int layout, bool use_prefetch_stream);
+
+        // (optional) release idle scratch pool memory back to the device
+        void (*trim_pool)(ggml_backend_t backend);
     };
 
     struct ggml_backend {

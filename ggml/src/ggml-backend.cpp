@@ -832,6 +832,12 @@ void ggml_backend_synchronize(ggml_backend_t backend) {
     backend->iface.synchronize(backend);
 }
 
+void ggml_backend_trim_pool(ggml_backend_t backend) {
+    if (backend != NULL && backend->iface.trim_pool != NULL) {
+        backend->iface.trim_pool(backend);
+    }
+}
+
 ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(backend);
     GGML_ASSERT(backend->iface.graph_plan_create != NULL);

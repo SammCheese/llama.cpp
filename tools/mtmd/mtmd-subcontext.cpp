@@ -125,6 +125,9 @@ void mtmd_backends::release_compute() {
         return;
     }
     sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), sched_max_nodes, false, op_offload));
+    for (ggml_backend_t b : ptrs) {
+        ggml_backend_trim_pool(b);
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
         if (!backend_ids_changed && !graph_size_changed) {
             static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;

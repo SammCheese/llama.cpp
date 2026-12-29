@@ -35,6 +35,10 @@ struct llama_moe_cache_lookup {
     // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
     // -1 for the other experts, or nullptr
     ggml_tensor * host_ids = nullptr;
+
+    // [n_expert_used, n_tokens] lookup slots (>= 0 kept, -1 pruned) when cache-aware miss pruning wants weight renorm
+    ggml_tensor * slots_all = nullptr;
+    bool renorm_weights = false;
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -47,6 +51,14 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
+struct llama_moe_miss_prune_params {
+    float   p      = 0.0f;
+    float   w      = 0.0f;
+    int32_t kmin   = 2;
+    int32_t edge   = 0;
+    bool    renorm = true;
+};
+
 // keeps recently and repeatedly used experts of MoE layers in CPU memory (host or other CPU buffers) in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 // for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
@@ -57,7 +69,7 @@ public:
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // host_size is a host RAM tier between the cache and the model files, its misses are read into it (with direct I/O when it is on)
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size = 0, int32_t max_expert_used = 0);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size = 0, int32_t max_expert_used = 0, llama_moe_miss_prune_params miss_prune = {});
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
@@ -78,7 +90,7 @@ public:
 
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
-    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * weights = nullptr) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data

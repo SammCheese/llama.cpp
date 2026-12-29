@@ -475,7 +475,12 @@ llama_context::llama_context(
 
     cparams.moe_diversity          = params.moe_diversity;
     cparams.moe_adaptive_k         = params.moe_adaptive_k;
-    cparams.moe_adaptive_p         = params.moe_adaptive_p;
+    cparams.moe_adaptive_p           = params.moe_adaptive_p;
+    cparams.moe_miss_prune_p         = params.moe_miss_prune_p;
+    cparams.moe_miss_prune_w         = params.moe_miss_prune_w;
+    cparams.moe_miss_prune_kmin      = params.moe_miss_prune_kmin;
+    cparams.moe_miss_prune_edge      = params.moe_miss_prune_edge;
+    cparams.moe_miss_prune_no_renorm = params.moe_miss_prune_no_renorm;
 
     cparams.adhd                   = std::clamp(params.adhd, 0.0f, 2.0f);
     cparams.adhd_seed              = params.adhd_seed == LLAMA_DEFAULT_SEED ? (uint32_t) std::random_device{}() : params.adhd_seed;
@@ -763,7 +768,14 @@ llama_context::llama_context(
             const int32_t max_k = cparams.moe_adaptive_k > 0
                 ? std::min<int32_t>((int32_t) std::min<uint32_t>(hparams.n_expert, LLAMA_MAX_EXPERTS), cparams.moe_adaptive_k)
                 : 0;
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size, max_k);
+            const llama_moe_miss_prune_params miss_prune = {
+                cparams.moe_miss_prune_p,
+                cparams.moe_miss_prune_w,
+                cparams.moe_miss_prune_kmin,
+                cparams.moe_miss_prune_edge,
+                !cparams.moe_miss_prune_no_renorm,
+            };
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size, max_k, miss_prune);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -6225,6 +6237,10 @@ llama_context_params llama_context_default_params() {
         /*.moe_diversity               =*/ 0.0f,
         /*.moe_adaptive_k              =*/ 0,
         /*.moe_adaptive_p              =*/ 0.0f,
+        /*.moe_miss_prune_p            =*/ 0.0f,
+        /*.moe_miss_prune_w            =*/ 0.0f,
+        /*.moe_miss_prune_kmin         =*/ 2,
+        /*.moe_miss_prune_edge         =*/ 0,
         /*.adhd                        =*/ 0.0f,
         /*.adhd_seed                   =*/ LLAMA_DEFAULT_SEED,
         /*.n_cpu_kv                    =*/ 0,
@@ -6246,6 +6262,7 @@ llama_context_params llama_context_default_params() {
         /*.dense_borrow                =*/ false,
         /*.vision_swa_pin              =*/ false,
         /*.adhd_no_kv_fog              =*/ false,
+        /*.moe_miss_prune_no_renorm    =*/ false,
         /*.kv_compact                  =*/ false,
         /*.kv_compact_mode             =*/ 0,
         /*.sampler                     =*/ nullptr,

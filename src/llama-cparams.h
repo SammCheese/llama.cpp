@@ -87,6 +87,11 @@ struct llama_cparams {
     float    moe_diversity;
     int32_t  moe_adaptive_k;
     float    moe_adaptive_p;
+    float    moe_miss_prune_p;
+    float    moe_miss_prune_w;
+    int32_t  moe_miss_prune_kmin;
+    int32_t  moe_miss_prune_edge;
+    bool     moe_miss_prune_no_renorm;
 
     float    adhd;
     uint32_t adhd_seed;

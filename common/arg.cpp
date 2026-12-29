@@ -3481,6 +3481,57 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_ADAPTIVE_P"));
     add_opt(common_arg(
+        {"--moe-miss-prune-p"}, "F",
+        string_format("cumulative MoE router probability threshold in [0.0, 1.0) to prune cold MoE cache misses (default: %.2f; 0.0 = disabled)", params.moe_miss_prune_p),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v >= 1.0f) {
+                throw std::invalid_argument("moe-miss-prune-p must be in [0.0, 1.0)");
+            }
+            params.moe_miss_prune_p = v;
+        }
+    ).set_env("LLAMA_ARG_MOE_MISS_PRUNE_P"));
+    add_opt(common_arg(
+        {"--moe-miss-prune-w"}, "F",
+        string_format("normalized MoE router weight threshold in [0.0, 1.0) below which cold MoE cache misses are pruned (default: %.2f; 0.0 = disabled)", params.moe_miss_prune_w),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v >= 1.0f) {
+                throw std::invalid_argument("moe-miss-prune-w must be in [0.0, 1.0)");
+            }
+            params.moe_miss_prune_w = v;
+        }
+    ).set_env("LLAMA_ARG_MOE_MISS_PRUNE_W"));
+    add_opt(common_arg(
+        {"--moe-miss-prune-kmin"}, "N",
+        string_format("minimum MoE experts kept per token before cold-miss pruning applies (default: %d)", params.moe_miss_prune_kmin),
+        [](common_params & params, const std::string & value) {
+            const int v = std::stoi(value);
+            if (v < 1) {
+                throw std::invalid_argument("moe-miss-prune-kmin must be >= 1");
+            }
+            params.moe_miss_prune_kmin = v;
+        }
+    ).set_env("LLAMA_ARG_MOE_MISS_PRUNE_KMIN"));
+    add_opt(common_arg(
+        {"--moe-miss-prune-edge"}, "N",
+        string_format("skip MoE cold-miss pruning on the first N and last N layers (default: %d)", params.moe_miss_prune_edge),
+        [](common_params & params, const std::string & value) {
+            const int v = std::stoi(value);
+            if (v < 0) {
+                throw std::invalid_argument("moe-miss-prune-edge must be >= 0");
+            }
+            params.moe_miss_prune_edge = v;
+        }
+    ).set_env("LLAMA_ARG_MOE_MISS_PRUNE_EDGE"));
+    add_opt(common_arg(
+        {"--moe-miss-prune-no-renorm"},
+        "disable GPU weight renormalization after MoE cold-miss pruning",
+        [](common_params & params) {
+            params.moe_miss_prune_no_renorm = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_MISS_PRUNE_NO_RENORM"));
+    add_opt(common_arg(
         {"--adhd"}, "F",
         string_format("enable ADHD inference mode: soft KV working-memory fog + hyperfocus anchor, MoE router drift, and associative tangent sampler in [0.0, 2.0] (default: %.2f; 0.0 = disabled, typical 0.3..1.0)", params.adhd),
         [](common_params & params, const std::string & value) {

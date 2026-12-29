@@ -677,7 +677,12 @@ struct common_params {
 
     float    moe_diversity          = 0.0f;  // anti-redundancy MoE router penalty lambda >= 0.0 (0.0 = disabled)
     int32_t  moe_adaptive_k         = 0;     // override max active MoE experts per layer (0 = model default, 1..32)
-    float    moe_adaptive_p         = 0.0f;  // cumulative router mass threshold in (0, 1) to prune excess tail experts (0.0 = disabled)
+    float    moe_adaptive_p           = 0.0f;  // cumulative router mass threshold in (0, 1) to prune excess tail experts (0.0 = disabled)
+    float    moe_miss_prune_p         = 0.0f;  // cumulative router mass threshold in (0, 1) to prune cold MoE cache misses (0.0 = disabled)
+    float    moe_miss_prune_w         = 0.0f;  // normalized router weight threshold in (0, 1) below which cold MoE cache misses are pruned (0.0 = disabled)
+    int32_t  moe_miss_prune_kmin      = 2;     // minimum experts kept per token before cold-miss pruning applies
+    int32_t  moe_miss_prune_edge      = 0;     // skip cold-miss pruning on the first N and last N layers
+    bool     moe_miss_prune_no_renorm = false; // disable GPU weight renormalization after cold-miss pruning
 
     float    adhd                   = 0.0f;  // ADHD mode strength in [0.0, 2.0] (0.0 = disabled, typical 0.3..1.0)
     bool     adhd_no_kv_fog         = false; // disable KV attention working-memory fog in ADHD mode (used by --adhd-safe)

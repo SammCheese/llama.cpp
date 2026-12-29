@@ -2591,7 +2591,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_diversity          = params.moe_diversity;
     cparams.moe_adaptive_k         = params.moe_adaptive_k;
-    cparams.moe_adaptive_p         = params.moe_adaptive_p;
+    cparams.moe_adaptive_p           = params.moe_adaptive_p;
+    cparams.moe_miss_prune_p         = params.moe_miss_prune_p;
+    cparams.moe_miss_prune_w         = params.moe_miss_prune_w;
+    cparams.moe_miss_prune_kmin      = params.moe_miss_prune_kmin;
+    cparams.moe_miss_prune_edge      = params.moe_miss_prune_edge;
+    cparams.moe_miss_prune_no_renorm = params.moe_miss_prune_no_renorm;
 
     cparams.adhd                   = params.adhd;
     cparams.adhd_seed              = params.sampling.seed;

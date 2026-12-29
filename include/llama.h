@@ -433,6 +433,10 @@ extern "C" {
         float    moe_diversity;          // anti-redundancy MoE router penalty lambda >= 0.0 (0.0 = disabled, typical 0.15..0.40)
         int32_t  moe_adaptive_k;         // override max active MoE experts per layer (0 = model default, 1..32)
         float    moe_adaptive_p;         // cumulative router mass threshold in (0, 1) to prune excess tail experts (0.0 = disabled)
+        float    moe_miss_prune_p;       // cumulative router mass threshold in (0, 1) to prune cold MoE cache misses (0.0 = disabled)
+        float    moe_miss_prune_w;       // normalized router weight threshold in (0, 1) below which cold MoE cache misses are pruned (0.0 = disabled)
+        int32_t  moe_miss_prune_kmin;    // minimum experts kept per token before cold-miss pruning applies (default: 2)
+        int32_t  moe_miss_prune_edge;    // skip cold-miss pruning on the first N and last N layers (default: 0)
 
         float    adhd;                   // ADHD inference strength in [0.0, 2.0] (0.0 = disabled, typical 0.3..1.0)
         uint32_t adhd_seed;              // RNG seed for ADHD attention/router perturbations (LLAMA_DEFAULT_SEED = random)
@@ -470,6 +474,7 @@ extern "C" {
         bool dense_borrow;           // cache extra CPU dense FFN layers in spare/borrowed VRAM during decode, releasing for large prefills
         bool vision_swa_pin;         // keep multimodal KV cells visible in SWA layers beyond the sliding window
         bool adhd_no_kv_fog;         // disable KV attention working-memory fog in ADHD mode (used by adhd_safe)
+        bool moe_miss_prune_no_renorm; // disable GPU weight renormalization after cold-miss pruning (default: false)
         bool    kv_compact;          // prepare KV cache for Attention Matching compaction
         int32_t kv_compact_mode;     // compaction mode hint for KV allocation: 0 = AM-full (separate K/V), 1 = evict-only, 2 = AM-beta (keeps compact K=V)
 

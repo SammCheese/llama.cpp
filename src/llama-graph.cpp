@@ -2845,7 +2845,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts, weight_before_ffn ? nullptr : weights);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -3045,6 +3045,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     if (!weight_before_ffn) {
+        if (cache.slots_all != nullptr && cache.renorm_weights && norm_w) {
+            ggml_tensor * kept = ggml_step(ctx0, ggml_scale_bias(ctx0, ggml_cast(ctx0, cache.slots_all, GGML_TYPE_F32), 1.0f, 0.5f));
+            ggml_tensor * w2   = ggml_mul(ctx0, ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens), kept);
+            ggml_tensor * wsum = ggml_clamp(ctx0, ggml_sum_rows(ctx0, w2), 6.103515625e-5f, INFINITY);
+            weights = ggml_reshape_3d(ctx0, ggml_div(ctx0, w2, wsum), 1, n_expert_used, n_tokens);
+        }
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }

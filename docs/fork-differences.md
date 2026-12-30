@@ -2,7 +2,7 @@
 
 > **AI Disclaimer:** The fork-specific features, tooling, and documentation described in this document were largely written and iterated on with AI assistance. They are experimental extensions built for personal research and local inference workflows.
 
-This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds twenty-three groups of extensions. Each feature is documented in detail under [`docs/fork-differences/`](fork-differences/).
+This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds twenty-four groups of extensions. Each feature is documented in detail under [`docs/fork-differences/`](fork-differences/).
 
 ## Feature Index
 
@@ -32,10 +32,11 @@ This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds
 19. [MoE Cache Prefill VRAM Borrowing (`--moe-cache-borrow`) & Physical P-Core Pinning (`-cpc`)](fork-differences/moe-cache-borrow-p-cores.md) - Borrows MoE cache VRAM during large prefills with warm restore for decode, and confines CPU threads to physical P-cores.
 20. [Dense Model Partial-Offload, Async H2D Streaming, `CPU_REPACK` GPU Unpack & `--dense-borrow`](fork-differences/dense-offload-streaming-borrow.md) - Split-fragmentation fixes, double-buffered async H2D weight streaming, `Q6_K` 8x8 AVX2 repack + GPU un-repack, `--fit` boundary splitting, and dense prefill VRAM borrowing.
 21. [Windows Async Direct-IO PLE Row Reader & `PrefetchVirtualMemory` Guard](fork-differences/windows-async-ple-reader.md) - Replaces slow Windows `PrefetchVirtualMemory` stalls with `QD=256` async IOCP Direct-IO gathers and a 36 MiB hot-row cache for lazy PLE tables.
+22. [Cache-Aware MoE Cold-Miss Pruning (`--moe-miss-prune-p`, `--moe-miss-prune-w`)](fork-differences/moe-miss-prune.md) - Skips low-weight cold MoE cache misses on the host-lookup decode path while keeping all VRAM hits, with layer-edge protection, GPU weight renormalization, and host-path `--moe-adaptive-p` skipping.
 
 ### Quantization & GGUF Tooling
-22. [GGUF Tensor Alignment & Metadata-Only First Split (`llama-quantize`)](fork-differences/gguf-alignment-metadata-split.md) - `--alignment` and `--no-tensor-first-split` for block-level deduplication across quant variants (100% stock-compatible).
-23. [`gguf-refine` Patches (CUDA Weight Quantizer, `--load-mode dio+map`, Parallel MoE `imatrix`, `--tokens-file`)](fork-differences/gguf-refine-patches.md) - Ports six `gguf-refine` patches including 29x-166x CUDA weight quantization, `--target-tie-experts`, hybrid `dio+map` loading, and raw token-ID perplexity.
+23. [GGUF Tensor Alignment & Metadata-Only First Split (`llama-quantize`)](fork-differences/gguf-alignment-metadata-split.md) - `--alignment` and `--no-tensor-first-split` for block-level deduplication across quant variants (100% stock-compatible).
+24. [`gguf-refine` Patches (CUDA Weight Quantizer, `--load-mode dio+map`, Parallel MoE `imatrix`, `--tokens-file`)](fork-differences/gguf-refine-patches.md) - Ports six `gguf-refine` patches including 29x-166x CUDA weight quantization, `--target-tie-experts`, hybrid `dio+map` loading, and raw token-ID perplexity.
 
 ---
 
@@ -66,3 +67,4 @@ This fork (`SammCheese/llama.cpp`) tracks upstream `ggml-org/llama.cpp` and adds
 | [`gguf-refine` Patches](fork-differences/gguf-refine-patches.md) | `--load-mode dio+map`, `llama-quantize --target-tie-experts`, `llama-perplexity --tokens-file`, `GGML_CUDA_HOST_MAX_BUFFER_SIZE_MB` | `LLAMA_LOAD_MODE_DIO_MAP`, `llama_model_quantize_params::target_tie_experts` |
 | [Attention Matching KV Compaction](fork-differences/kv-compaction.md) | `--kv-compact`, `--kv-compact-ratio`, `--kv-compact-target`, `--kv-compact-trigger`, `--kv-compact-mode`, `--kv-compact-sink`, `--kv-compact-recent`, `--kv-compact-qref` (`LLAMA_ARG_KV_COMPACT*`) | `llama_context_params::{kv_compact, kv_compact_mode}`, `struct llama_kv_compact_params`, `llama_kv_compact_{default_params,qref_enable,qref_clear,qref_clear_seq,seq_used,seq}` |
 | [Async Direct-IO PLE Reader (Windows)](fork-differences/windows-async-ple-reader.md) | Automatic with `--lazy-mode on` / `auto` on `per_layer_token_embd.weight` | *(internal `llama_lazy_row_reader` IOCP gather + `PrefetchVirtualMemory` guard)* |
+| [Cache-Aware MoE Cold-Miss Pruning](fork-differences/moe-miss-prune.md) | `--moe-miss-prune-p`, `--moe-miss-prune-w`, `--moe-miss-prune-kmin`, `--moe-miss-prune-edge`, `--moe-miss-prune-no-renorm` (`LLAMA_ARG_MOE_MISS_PRUNE_*`) | `llama_context_params::{moe_miss_prune_p, moe_miss_prune_w, moe_miss_prune_kmin, moe_miss_prune_edge, moe_miss_prune_no_renorm}` |

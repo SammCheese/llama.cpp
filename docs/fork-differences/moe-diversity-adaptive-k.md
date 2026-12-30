@@ -9,7 +9,7 @@ Extends `llm_graph_context::build_moe_ffn()` for any MoE architecture to reduce 
   - Runs greedy MMR selection on normalized router probabilities (always preserving the top-1 expert, penalizing redundant neighbors for slots `2..K`), then weights the chosen experts using their true unpenalized softmax probabilities.
 - **Adaptive-K routing (`--moe-adaptive-k`, `--moe-adaptive-p`):**
   - `--moe-adaptive-k N` overrides the maximum active experts per layer (e.g. `10` or `12` on Gemma 4's 128-expert MoE, with matching `llama_moe_cache` buffer sizing).
-  - `--moe-adaptive-p F` applies a strictly lower-triangular prefix-sum mask (`ggml_mul_mat` + `ggml_step`) that always keeps at least `K_min = min(4, K_max)` experts and zeroes excess tail experts once cumulative router mass reaches `F`, renormalizing the active subset.
+  - `--moe-adaptive-p F` applies a strictly lower-triangular prefix-sum mask (`ggml_mul_mat` + `ggml_step`) that always keeps at least `K_min = min(4, K_max)` experts and zeroes excess tail experts once cumulative router mass reaches `F`, renormalizing the active subset. On the `llama_moe_cache` host-lookup path, zero-weighted experts also skip host transfer and compute (see [Cache-Aware MoE Cold-Miss Pruning](moe-miss-prune.md)).
 - **New CLI options & environment variables:**
   - `--moe-diversity F` (`LLAMA_ARG_MOE_DIVERSITY`) - anti-redundancy penalty `lambda >= 0.0` (default: `0.0`).
   - `--moe-adaptive-k N` (`LLAMA_ARG_MOE_ADAPTIVE_K`) - max active experts per layer, `0` = model default, `1..32` (default: `0`).
